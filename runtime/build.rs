@@ -93,7 +93,7 @@ fn main() {
     if macos && shared_transport.is_none() {
         println!("cargo:rustc-cfg=metal_direct");
         cc::Build::new()
-            .file("native/metal_direct.m")
+            .files(["native/metal_direct.m", "native/bench_present.m"])
             .flag("-fobjc-arc")
             .includes(pkg_config::probe_library("sdl2").unwrap().include_paths)
             .warnings_into_errors(true)

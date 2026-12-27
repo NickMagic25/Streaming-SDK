@@ -13,6 +13,8 @@ mod composition;
 mod layers;
 #[cfg(metal_direct)]
 mod metal;
+#[cfg(target_os = "macos")]
+pub(crate) mod bench;
 #[cfg(linux_pyrowave)]
 mod vulkan;
 #[cfg(linux_pyrowave)]

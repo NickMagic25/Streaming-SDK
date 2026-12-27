@@ -23,6 +23,42 @@
 
 enum { MAX_SURFACES = 32 };
 
+#ifdef __APPLE__
+// Benchmark only (bench-video). All zero for every other command, which keeps
+// the shipped path with no clock reads. Times are {wall, thread CPU} ns.
+// timers: 0 off, 1 both clocks, 2 wall only.
+typedef struct {
+  int stage, timers, source_format, output_format, source_stride[4];
+  uint64_t alloc[2], copy[2], send[2], receive[2], download[2], export_[2];
+  uint64_t hardware_frames, download_buffers;
+  const uint8_t *download_data;
+} M7Bench;
+enum { BENCH_FULL, BENCH_NO_DOWNLOAD, BENCH_NO_EXPORT, BENCH_REUSE };
+M7Bench ml_bench;
+const char *ml_bench_format(int format) { return av_get_pix_fmt_name(format); }
+static void bench_mark(uint64_t t[2]) {
+  if (!ml_bench.timers) return;
+  t[0] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (ml_bench.timers == 1) t[1] = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+}
+static void bench_lap(const uint64_t t[2], uint64_t sum[2]) {
+  if (!ml_bench.timers) return;
+  sum[0] += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t[0];
+  if (ml_bench.timers == 1) sum[1] += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t[1];
+}
+#define BENCH_STAGE(x) (ml_bench.stage == (x))
+#define BENCH_TIMED(field, statement)                \
+  do {                                               \
+    uint64_t bench_t[2] = {0, 0};                    \
+    bench_mark(bench_t);                             \
+    statement;                                       \
+    bench_lap(bench_t, ml_bench.field);              \
+  } while (0)
+#else
+#define BENCH_STAGE(x) 0
+#define BENCH_TIMED(field, statement) statement
+#endif
+
 typedef struct {
 #ifdef _WIN32
   HMODULE dll;
@@ -360,11 +396,12 @@ int ml_decoder_drain(void *handle) {
 
 int ml_decoder_send(Decoder *decoder, const uint8_t *data, int len,
                     const M7FrameMeta *input) {
-  int result = av_new_packet(decoder->packet, len);
+  int result;
+  BENCH_TIMED(alloc, result = av_new_packet(decoder->packet, len));
   if (result < 0) {
     return result;
   }
-  memcpy(decoder->packet->data, data, (size_t)len);
+  BENCH_TIMED(copy, memcpy(decoder->packet->data, data, (size_t)len));
   M7FrameMeta metadata = *input;
 #if defined(_WIN32) || defined(M7_STATIC_PYRO)
   if (decoder->pyro) {
@@ -401,7 +438,7 @@ int ml_decoder_send(Decoder *decoder, const uint8_t *data, int len,
   }
   metadata.decode_submit_us = ml_frame_clock();
   memcpy(decoder->packet->opaque_ref->data, &metadata, sizeof metadata);
-  result = avcodec_send_packet(decoder->codec, decoder->packet);
+  BENCH_TIMED(send, result = avcodec_send_packet(decoder->codec, decoder->packet));
   av_packet_unref(decoder->packet);
   return result;
 }
@@ -517,7 +554,8 @@ static int offer_surface(Decoder *decoder, const M7FrameMeta *meta, const Surfac
 
 static int receive_common(Decoder *decoder, uint8_t *out, int out_len,
                           M7FrameMeta *meta, const SurfaceOffer *offer) {
-  int result = avcodec_receive_frame(decoder->codec, decoder->frame);
+  int result;
+  BENCH_TIMED(receive, result = avcodec_receive_frame(decoder->codec, decoder->frame));
 #ifdef __ANDROID__
   if (decoder->draining) {
     // Output format and buffer changes can precede the final pictures.
@@ -553,6 +591,7 @@ static int receive_common(Decoder *decoder, uint8_t *out, int out_len,
     result = AVERROR_INVALIDDATA;
   } else if (decoder->download) {
 #ifdef __APPLE__
+    ml_bench.hardware_frames += frame->format == AV_PIX_FMT_VIDEOTOOLBOX;
     if (offer) {
       *offer->reason = offer_surface(decoder, meta, offer);
       *offer->direct = taken = *offer->reason == 0;
@@ -560,14 +599,29 @@ static int receive_common(Decoder *decoder, uint8_t *out, int out_len,
 #else
     (void)offer;
 #endif
-    if (taken) {
-      result = out_len; // Nonzero reports a picture.
+    // A skipped stage still reports a picture: 0 would mean "no frame".
+    if (taken || BENCH_STAGE(BENCH_NO_DOWNLOAD)) {
+      result = out_len;
     } else {
-      result = av_hwframe_transfer_data(decoder->download, frame, 0);
+      BENCH_TIMED(download, result = av_hwframe_transfer_data(decoder->download, frame, 0));
+#ifdef __APPLE__
       if (result >= 0) {
-        result = export_frame(decoder, decoder->download, out, out_len);
+        AVFrame *d = decoder->download;
+        ml_bench.download_buffers += d->data[0] != ml_bench.download_data;
+        ml_bench.download_data = d->data[0];
+        ml_bench.source_format = d->format;
+        ml_bench.output_format = decoder->pixels;
+        memcpy(ml_bench.source_stride, d->linesize, sizeof ml_bench.source_stride);
       }
-      av_frame_unref(decoder->download);
+#endif
+      if (result >= 0) {
+        if (BENCH_STAGE(BENCH_NO_EXPORT) || BENCH_STAGE(BENCH_REUSE))
+          result = out_len;
+        else
+          BENCH_TIMED(export_, result = export_frame(decoder, decoder->download, out, out_len));
+      }
+      if (!BENCH_STAGE(BENCH_REUSE))
+        av_frame_unref(decoder->download);
     }
   } else {
     result = export_frame(decoder, frame, out, out_len);

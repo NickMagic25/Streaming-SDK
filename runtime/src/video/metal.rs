@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn ml_metal_reset(ctx: *mut c_void);
     fn ml_metal_close(ctx: *mut c_void);
     fn ml_metal_error(ctx: *const c_void) -> *const c_char;
+    fn ml_metal_pixel_format(ctx: *const c_void) -> u32;
     fn ml_metal_counts(out: *mut Counts);
     fn ml_metal_drain(timeout_ms: u32) -> u64;
     fn ml_decoder_receive_direct(
@@ -82,6 +83,10 @@ pub(super) struct Direct {
     linear: bool,
     // Tags of the pending picture. Set and cleared together with the native slot.
     expect: Cell<Option<[u32; 2]>>,
+    /// Set by the benchmark only while its timers are on.
+    pub(super) timer: Cell<Option<fn() -> [u64; 2]>>,
+    /// Last import, {wall, thread CPU} ns, measured inside the callback.
+    pub(super) import_ns: Cell<[u64; 2]>,
     _local: PhantomData<Rc<()>>,
 }
 
@@ -152,6 +157,8 @@ impl Direct {
             failed: Cell::new(false),
             linear,
             expect: Cell::new(None),
+            timer: Cell::new(None),
+            import_ns: Cell::new([0; 2]),
             _local: PhantomData,
         })
     }
@@ -215,6 +222,14 @@ impl Direct {
         Ok(())
     }
 
+    /// FourCC of the last imported picture, empty before the first.
+    pub(super) fn pixel_format(&self) -> String {
+        // SAFETY: live context.
+        match unsafe { ml_metal_pixel_format(self.ctx.as_ptr()) } {
+            0 => String::new(),
+            code => code.to_be_bytes().iter().map(|&b| char::from(b)).collect(),
+        }
+    }
     pub(super) fn counts() -> Counts {
         let mut counts = Counts::default();
         // SAFETY: writable matching C layout; callable from any thread.
@@ -232,7 +247,14 @@ impl Direct {
 // decoder lends the pixel buffer for the duration of the call.
 unsafe extern "C" fn import(ctx: *mut c_void, pixel_buffer: *mut c_void, full_range: i32) -> i32 {
     let direct = unsafe { &*ctx.cast_const().cast::<Direct>() };
-    unsafe { ml_metal_import(direct.ctx.as_ptr(), pixel_buffer, full_range) }
+    let timer = direct.timer.get();
+    let begin = timer.map(|now| now());
+    let status = unsafe { ml_metal_import(direct.ctx.as_ptr(), pixel_buffer, full_range) };
+    if let Some((now, begin)) = timer.zip(begin) {
+        let end = now();
+        direct.import_ns.set([end[0] - begin[0], end[1] - begin[1]]);
+    }
+    status
 }
 
 impl Drop for Direct {
