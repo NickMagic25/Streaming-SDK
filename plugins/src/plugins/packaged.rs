@@ -555,7 +555,7 @@ impl Slot {
     }
 
     /// The versioned name that bindings and provider tables declare.
-    pub fn contract(self) -> String {
+    pub(crate) fn contract(self) -> String {
         format!(
             "{}/{}",
             self.layout().0,
