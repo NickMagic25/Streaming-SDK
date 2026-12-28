@@ -53,6 +53,32 @@ def check_images(images, library_dir):
             f"expected exactly one pinned SDL 3 image, found {sdl3}")
 
 
+def validate_cadence(run, fps, shown):
+    details = run["details"]
+    frames = run["frames"]
+    refresh = details["display"]["refresh"]
+    # Between one and two nominal refresh opportunities per clip frame.
+    # The lower edge allows a 120 Hz mode reported at a fractional rate.
+    require(math.isfinite(refresh) and 0.995 * fps <= refresh <= 2 * fps,
+            f"display refresh {refresh} Hz outside {0.995 * fps:g}–{2 * fps:g} Hz")
+    missed = frames - len(shown)
+    # Score at least 99% of the intended pictures so the shown subset represents the run.
+    require(missed * 100 <= frames, f"{missed}/{frames} frames never shown; need at least 99% shown")
+    # With 100 intervals, a 1% tail has at least one observed sample.
+    require(len(shown) - 1 >= 100, f"only {len(shown) - 1} on-screen gap samples; need 100")
+    # Last warm-up return to last scored return spans N clip periods.
+    # Allow one clip period of return-time displacement at either endpoint.
+    require(abs(run["elapsed_ns"] * fps - frames * 1_000_000_000) <= 2_000_000_000,
+            f"scored elapsed time {run['elapsed_ns'] / 1e9:.6f} s outside two clip periods of {frames / fps:g} s")
+    # Compare the displayed span to the original frame indices. Each endpoint
+    # can shift by a refresh interval without changing the underlying cadence.
+    first_index, first_stamp = shown[0]
+    last_index, last_stamp = shown[-1]
+    expected = (last_index - first_index) * 1_000_000_000 / fps
+    require(abs(last_stamp - first_stamp - expected) <= 2_000_000_000 / refresh,
+            "on-screen cadence outside two refresh periods of the clip span")
+
+
 def validate(run, variant, mode, frames, warmup, library_dir, capture=False):
     width, height, fps, hold = MODES[mode]
     require(run["variant"] == variant and run["mode"] == [width, height, fps], "wrong variant or mode")
@@ -77,7 +103,8 @@ def validate(run, variant, mode, frames, warmup, library_dir, capture=False):
     require(details["drawables_missing_timestamps"] == 0, "missing on-screen timestamp callbacks")
     require(all(len(row) == 3 and row[0] > 0 and row[1] >= 0 and row[2] >= 0
                 for row in details["drawables"]), "malformed drawable samples")
-    displayed = [row[2] for row in details["drawables"] if row[2]]
+    shown = [(index, row[2]) for index, row in enumerate(details["drawables"]) if row[2]]
+    displayed = [stamp for _, stamp in shown]
     # Explicit zero from a delivered callback is a never-shown frame.
     require(len(displayed) >= min(2, frames), "too few on-screen timestamps")
     require(all(b > a for a, b in zip(displayed, displayed[1:])), "on-screen timestamps out of order")
@@ -102,6 +129,7 @@ def validate(run, variant, mode, frames, warmup, library_dir, capture=False):
         require(1 <= d["peak_live"] <= 4, "direct path outside four-picture lifetime bound")
         require(all(row[10:16] == [0] * 6 for row in run["rows"]), "direct path transferred CPU pixels")
     if not capture:
+        validate_cadence(run, fps, shown)
         require(details["destination"][2:] == [2560, 1440], "expected 2560x1440 display area")
 
 
@@ -138,6 +166,7 @@ def metrics(run):
         "screen_gap_sd_ms": statistics.pstdev(gaps),
         "screen_gap_p99_ms": gaps[min(len(gaps) - 1, int(0.99 * len(gaps)))],
         "never_shown": run["frames"] - len(shown),
+        "refresh_hz": details["display"]["refresh"],
     }
 
 
@@ -150,35 +179,67 @@ def compare(z, m):
             if exceeds(z[key] - m[key], limit)}
 
 
+def block_numbers(group):
+    lines = []
+    for variant in VARIANTS:
+        run = group[variant]
+        numbers = f"{variant} {run['refresh_hz']:g} Hz, never shown {run['never_shown']}"
+        if variant in ("Z", "M"):
+            numbers += (f", render mean {run['render_mean_ms']:.3f} ms,"
+                        f" CPU {run['cpu_ms_per_frame']:.3f} ms/frame,"
+                        f" latency median {run['screen_latency_median_ms']:.3f} ms,"
+                        f" gap SD {run['screen_gap_sd_ms']:.3f} ms,"
+                        f" gap p99 {run['screen_gap_p99_ms']:.3f} ms")
+        else:
+            numbers += f", CPU {run['cpu_ms_per_frame']:.3f} ms/frame"
+        lines.append(f"  {numbers}, {run['cores']:.3f} cores")
+    return lines
+
+
 def evaluate(blocks):
     passed = {mode: 0 for mode in MODES}
+    invalid = set(MODES) if len(blocks) != BLOCKS else set()
     savings = []
     lines = []
     for index, runs in enumerate(blocks, 1):
         for mode in MODES:
-            try:
-                group = {v: runs[mode, v] for v in VARIANTS}
-                problems = [f"{v} {run}" for v, run in group.items() if isinstance(run, str)]
-                require(not problems, "; ".join(problems))
-                miss = compare(group["Z"], group["M"])
-                if mode == "4k120":
-                    savings.append(group["F"]["cores"] - group["Z"]["cores"])
-                if not miss:
-                    passed[mode] += 1
-                verdict = ("FAIL " + ", ".join(f"{key} +{delta:.6g} (limit {LIMITS[key]})"
-                           for key, delta in miss.items())) if miss else "PASS"
-            except (KeyError, ValueError) as error:
-                verdict = f"FAIL invalid or missing run ({error})"
-            lines.append(f"Block {index} {mode} {verdict}")
-    lines += [f"{mode} {'PASS' if count >= 4 else 'FAIL'} {count}/{BLOCKS}"
-              for mode, count in passed.items()]
-    # Sanity uses the median paired 4K saving over valid blocks.
-    saving = statistics.median(savings) if savings else 0
-    sanity = not exceeds(0.10, saving)
-    lines.append(f"4k120 CPU sanity {'PASS' if sanity else 'FAIL'} {saving:.3f} cores saved (minimum 0.10)")
-    ok = len(blocks) == BLOCKS and all(n >= 4 for n in passed.values()) and sanity
-    lines.append(f"Overall {'PASS' if ok else 'FAIL'}")
-    return ok, lines
+            label = f"Block {index} {mode}"
+            group = {v: runs.get((mode, v), "missing run") for v in VARIANTS}
+            problems = [f"{v} {run}" for v, run in group.items() if isinstance(run, str)]
+            if problems:
+                invalid.add(mode)
+                lines.append(f"{label} INVALID ({'; '.join(problems)})")
+                continue
+            z, m = group["Z"], group["M"]
+            miss = compare(z, m)
+            if mode == "4k120":
+                savings.append(group["F"]["cores"] - z["cores"])
+            if miss:
+                detail = ", ".join(f"{key} +{delta:.6g} (limit {LIMITS[key]})"
+                                   for key, delta in miss.items())
+                latency_miss = miss.get("screen_latency_median_ms")
+                vsync_ms = 1000 / z["refresh_hz"]
+                if latency_miss is not None and abs(latency_miss - vsync_ms) <= 0.25:
+                    detail += f"; latency difference is within 0.25 ms of one vsync ({vsync_ms:.3f} ms)"
+                lines.append(f"{label} FAIL {detail}")
+            else:
+                passed[mode] += 1
+                lines.append(f"{label} PASS")
+            lines.extend(block_numbers(group))
+    for mode, count in passed.items():
+        verdict = "INVALID" if mode in invalid else ("PASS" if count >= 4 else "FAIL")
+        lines.append(f"{mode} {verdict} {count}/{BLOCKS}")
+    # Sanity uses the median paired 4K saving over all five valid blocks.
+    sanity = False
+    if "4k120" in invalid:
+        lines.append("4k120 CPU sanity INVALID")
+    else:
+        saving = statistics.median(savings)
+        sanity = not exceeds(0.10, saving)
+        lines.append(f"4k120 CPU sanity {'PASS' if sanity else 'FAIL'} {saving:.3f} cores saved (minimum 0.10)")
+    verdict = "INVALID" if invalid else ("PASS" if all(n >= 4 for n in passed.values()) and sanity else "FAIL")
+    lines.append(f"Overall {verdict}")
+    return verdict, lines
 
 
 def load_blocks(results):
@@ -208,12 +269,12 @@ def main():
     parser.add_argument("results", type=Path)
     args = parser.parse_args()
     try:
-        ok, lines = evaluate(list(load_blocks(args.results)))
+        verdict, lines = evaluate(list(load_blocks(args.results)))
         print(*lines, sep="\n")
-    except (OSError, KeyError, ValueError) as error:
-        print(f"Overall FAIL {error}")
-        return 1
-    return 0 if ok else 1
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        print(f"Overall INVALID {error}")
+        return 2
+    return {"PASS": 0, "FAIL": 1, "INVALID": 2}[verdict]
 
 
 if __name__ == "__main__":

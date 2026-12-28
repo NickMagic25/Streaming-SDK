@@ -7,30 +7,33 @@ import analysis as a
 LIB = "/sdl3poc/pinned/lib"
 
 
-def fixture():
+def fixture(frames=960):
     columns = list(a.BASE_COLUMNS) + ["import_wall", "import_cpu"]
     row = [0] * len(columns)
     for name, ns in (("import_wall", 35_000), ("draw_wall", 75_000), ("present_wall", 90_000)):
         row[columns.index(name)] = ns
+    drawables = [[101_000_000 + i * 1_000_000_000 // 120, 0, 104_000_000 + i * 1_000_000_000 // 120]
+                 for i in range(frames)]
+    elapsed = frames * 1_000_000_000 // 120
     return {
         "variant": "Z", "profile": "hevc", "mode": [2560, 1440, 120], "timers": 1,
         "pacing": {"sched": 4, "precise": True, "hold_us": 3600, "burn_us": 0},
-        "frames": 4, "units": 4, "decoded": 4, "submitted": 4, "warmup_frames": 12,
+        "frames": frames, "units": frames, "decoded": frames, "submitted": frames, "warmup_frames": 12,
+        "elapsed_ns": elapsed,
         "leases": {"acquired": 16, "released": 16},
         "timebase": [2, 1],
         "usage_start": {"at_ns": 99_000_000, "player": {"pid": 42, "user_ticks": 1, "system_ticks": 5}},
-        "usage_end": {"at_ns": 139_000_000, "player": {"pid": 42, "user_ticks": 2_000_001, "system_ticks": 5}},
-        "columns": columns, "rows": [list(row) for _ in range(4)],
+        "usage_end": {"at_ns": 99_000_000 + elapsed, "player": {"pid": 42, "user_ticks": frames * 500_000 + 1, "system_ticks": 5}},
+        "columns": columns, "rows": [list(row) for _ in range(frames)],
         "images": ["/sdl3poc/pinned/lib/libSDL3.dylib", "/sdl3poc/pinned/lib/libavcodec.62.dylib", "/usr/lib/libSystem.B.dylib", "/usr/lib/libcrypto.46.dylib"],
         "details": {
             "renderer": "metal", "video_driver": "cocoa", "sdl_version": 3_004_012, "fallbacks": 0,
-            "hardware_frames": 4, "geometry_changes": 0, "hidden_frames": 0,
+            "hardware_frames": frames, "geometry_changes": 0, "hidden_frames": 0,
             "window_flags_start": 0x200, "window_flags_end": 0x200, "uploads": 0,
-            "drawables_acquired": 4, "drawables_missing_timestamps": 0,
-            "drawables": [[101_000_000, 0, 104_000_000], [110_000_000, 0, 0],
-                          [119_000_000, 0, 121_000_000], [127_000_000, 0, 129_000_000]],
+            "drawables_acquired": frames, "drawables_missing_timestamps": 0,
+            "drawables": drawables, "display": {"refresh": 165.0},
             "first_due_ns": 100_000_000, "destination": [448, 398, 2560, 1440],
-            "direct": {"imports": 4, "draws": 4, "no_pass": 0, "import_failed": 0, "cap_timeouts": 0,
+            "direct": {"imports": frames, "draws": frames, "no_pass": 0, "import_failed": 0, "cap_timeouts": 0,
                        "live_after_drain": 0, "peak_live": 4,
                        "session": {"no_pass": 0, "import_failed": 0, "cap_timeouts": 0,
                                    "owners_created": 16, "owners_destroyed": 16}},
@@ -40,18 +43,18 @@ def fixture():
 
 class RawRuns(unittest.TestCase):
     def validate(self, run):
-        a.validate(run, "Z", "1440p120", 4, 12, LIB)
+        a.validate(run, "Z", "1440p120", run["frames"], 12, LIB)
 
     def test_explicit_never_shown_counts_and_does_not_shift_latency_indices(self):
         run = fixture()
+        run["details"]["drawables"][1][2] = 0
         self.validate(run)
         result = a.metrics(run)
         self.assertAlmostEqual(result["render_mean_ms"], 0.20)
-        self.assertAlmostEqual(result["cores"], 0.10)
+        self.assertAlmostEqual(result["cores"], 0.12)
         self.assertAlmostEqual(result["cpu_ms_per_frame"], 1.0)
         self.assertAlmostEqual(result["screen_latency_median_ms"], 4.0)
-        self.assertAlmostEqual(result["screen_gap_p99_ms"], 17.0)
-        self.assertAlmostEqual(result["screen_gap_sd_ms"], 4.5)
+        self.assertAlmostEqual(result["screen_gap_p99_ms"], 1000 / 120, places=5)
         self.assertEqual(result["never_shown"], 1)
 
     def test_bad_samples(self):
@@ -76,11 +79,67 @@ class RawRuns(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.validate(run)
 
+    def test_coverage_limit_and_astra_sparse_run(self):
+        run = fixture()
+        for row in run["details"]["drawables"][1:10]:
+            row[2] = 0
+        self.validate(run)
+        run["details"]["drawables"][10][2] = 0
+        with self.assertRaisesRegex(ValueError, "10/960 frames never shown"):
+            self.validate(run)
+        for row in run["details"]["drawables"][1:-1]:
+            row[2] = 0
+        with self.assertRaisesRegex(ValueError, "958/960 frames never shown"):
+            self.validate(run)
+
+    def test_minimum_gap_samples(self):
+        self.validate(fixture(101))
+        with self.assertRaisesRegex(ValueError, "99 on-screen gap samples"):
+            self.validate(fixture(100))
+
+    def test_elapsed_time_must_match_frame_count(self):
+        for displacement in (-3, -2, 2, 3):
+            with self.subTest(displacement=displacement):
+                run = fixture()
+                run["elapsed_ns"] += int(displacement * 1_000_000_000 / 120)
+                if abs(displacement) == 3:
+                    with self.assertRaisesRegex(ValueError, "scored elapsed time"):
+                        self.validate(run)
+                else:
+                    self.validate(run)
+
+    def test_screen_span_compares_original_frame_indices(self):
+        run = fixture()
+        # Dropping an endpoint must not be mistaken for a slower display.
+        run["details"]["drawables"][0][2] = 0
+        self.validate(run)
+        for factor in (0.5, 1.02):
+            with self.subTest(factor=factor):
+                run = fixture()
+                for i, row in enumerate(run["details"]["drawables"]):
+                    row[0] = 101_000_000 + int(i * factor * 1_000_000_000 / 120)
+                    row[2] = row[0] + 3_000_000
+                with self.assertRaisesRegex(ValueError, "on-screen cadence"):
+                    self.validate(run)
+
+    def test_plausible_refresh(self):
+        for rate in (119.88, 120, 165, 240):
+            run = fixture()
+            run["details"]["display"]["refresh"] = rate
+            self.validate(run)
+        for rate in (0, 60, 241, float("nan"), float("inf")):
+            with self.subTest(rate=rate):
+                run = fixture()
+                run["details"]["display"]["refresh"] = rate
+                with self.assertRaisesRegex(ValueError, "display refresh"):
+                    self.validate(run)
+
 
 class SectionEight(unittest.TestCase):
     def blocks(self):
         sample = dict.fromkeys(a.LIMITS, 0.0)
         sample["cores"] = 0.2
+        sample["refresh_hz"] = 165
         block = {(m, v): sample.copy() for m in a.MODES for v in a.VARIANTS}
         block["4k120", "F"]["cores"] = 0.3
         return [copy.deepcopy(block) for _ in range(a.BLOCKS)]
@@ -98,9 +157,9 @@ class SectionEight(unittest.TestCase):
     def test_one_failure_allowed_in_each_mode(self):
         blocks = self.blocks()
         blocks[0]["4k120", "Z"]["screen_gap_sd_ms"] = 0.09
-        blocks[1]["1440p120", "X"] = "SDL 2 loaded"
+        blocks[1]["1440p120", "Z"]["never_shown"] = 2
         passed, lines = a.evaluate(blocks)
-        self.assertTrue(passed)
+        self.assertEqual(passed, "PASS")
         self.assertIn("1440p120 PASS 4/5", lines)
         self.assertIn("4k120 PASS 4/5", lines)
 
@@ -108,16 +167,35 @@ class SectionEight(unittest.TestCase):
         blocks = self.blocks()
         for block in blocks[:2]:
             block["1440p120", "Z"]["never_shown"] = 2
-        self.assertFalse(a.evaluate(blocks)[0])
+        self.assertEqual(a.evaluate(blocks)[0], "FAIL")
 
     def test_missing_block_fails_and_median_paired_cpu_sanity_is_required(self):
-        self.assertFalse(a.evaluate(self.blocks()[:4])[0])
+        self.assertEqual(a.evaluate(self.blocks()[:4])[0], "INVALID")
         blocks = self.blocks()
         for block in blocks[:3]:
             block["4k120", "F"]["cores"] = 0.299
         passed, lines = a.evaluate(blocks)
-        self.assertFalse(passed)
+        self.assertEqual(passed, "FAIL")
         self.assertIn("4k120 CPU sanity FAIL", "\n".join(lines))
+
+    def test_invalid_run_overrides_four_valid_passes(self):
+        blocks = self.blocks()
+        blocks[0]["1440p120", "X"] = "958/960 frames never shown"
+        verdict, lines = a.evaluate(blocks)
+        self.assertEqual(verdict, "INVALID")
+        self.assertIn("Block 1 1440p120 INVALID (X 958/960 frames never shown)", lines)
+        self.assertIn("1440p120 INVALID 4/5", lines)
+        self.assertIn("Overall INVALID", lines)
+
+    def test_latency_miss_near_one_vsync_is_annotated_and_counted(self):
+        blocks = self.blocks()
+        blocks[0]["1440p120", "Z"]["screen_latency_median_ms"] = 1000 / 165
+        verdict, lines = a.evaluate(blocks)
+        self.assertEqual(verdict, "PASS")
+        self.assertIn("1440p120 PASS 4/5", lines)
+        self.assertIn("Block 1 1440p120 FAIL", lines[0])
+        self.assertIn("one vsync", lines[0])
+        self.assertIn("Z 165 Hz, never shown 0", "\n".join(lines))
 
 
 if __name__ == "__main__":
