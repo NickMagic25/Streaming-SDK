@@ -54,8 +54,14 @@ impl Screen {
         unsafe {
             sys::hints::SDL_SetHint(c"SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS".as_ptr(), c"0".as_ptr());
             check(sys::init::SDL_Init(sys::init::SDL_INIT_VIDEO), "SDL_Init")?;
-            let window =
-                SDL_CreateWindow(c"sdl_zerocopy test".as_ptr(), w, h, SDL_WINDOW_RESIZABLE);
+            // For CI, where there is nobody to show a window to.
+            let hidden = if std::env::var_os("ZEROCOPY_HIDDEN").is_some() {
+                SDL_WINDOW_HIDDEN
+            } else {
+                SDL_WindowFlags(0)
+            };
+            let flags = SDL_WINDOW_RESIZABLE | hidden;
+            let window = SDL_CreateWindow(c"sdl_zerocopy test".as_ptr(), w, h, flags);
             check(!window.is_null(), "SDL_CreateWindow")?;
             let renderer = SDL_CreateRenderer(window, c"metal".as_ptr());
             if renderer.is_null() {

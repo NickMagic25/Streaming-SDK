@@ -85,6 +85,8 @@ jobs:
             cmake -S "client/$name" -B "$RUNNER_TEMP/$name" -DCMAKE_BUILD_TYPE=Release
             cmake --build "$RUNNER_TEMP/$name" --parallel 2
           done
+      - run: bash ../scripts/check-one-sdl.sh --self-test
+      - run: bash ../scripts/check-one-sdl.sh target
   client-runtime:
     runs-on: ubuntu-24.04
     steps:
@@ -192,6 +194,11 @@ jobs:
           "$RUNNER_TEMP/player/standalone-client" --help | grep '^Usage: standalone-client '
           python3 -B modules/test-distribution.py "$RUNNER_TEMP/player"
           python3 -B modules/test-updater.py "$RUNNER_TEMP/player/standalone-client"
+      - name: Check that only SDL 3 is linked
+        run: |
+          bash scripts/check-one-sdl.sh --self-test
+          bash scripts/check-one-sdl.sh plugins/target runtime/target examples/client/target \
+            "$RUNNER_TEMP/modular" "$RUNNER_TEMP/player"
 
   macos:
     runs-on: macos-15
@@ -200,6 +207,7 @@ jobs:
         with:
           persist-credentials: false
       - run: brew install pkgconf cmake openssl@3 sdl3 ffmpeg opus freetype
+      - run: echo "SDL $(pkg-config --modversion sdl3)"
       - name: Build and test the host and player
         run: |
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"
@@ -226,6 +234,28 @@ jobs:
           python3 -B runtime/tests/test-planar-providers.py "$player"
           python3 -B runtime/tests/test-sdk-streams.py --backend "$player"
           python3 -B runtime/check-linux-timing.py "$player"
+      - name: Zero-copy cases that need no visible window
+        env:
+          ZEROCOPY_HIDDEN: "1"
+          ZEROCOPY_FRAMES: "1000"
+        run: |
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix)/lib:/usr/local/lib:/usr/lib"
+          set -o pipefail
+          status=0
+          cargo test --manifest-path runtime/Cargo.toml --locked --test sdl_zerocopy -- \
+            colour scale stress lease-order faults hud resize flush dropped intermittent \
+            | tee "$RUNNER_TEMP/zerocopy.log" || status=$?
+          if grep '^zerocopy-test all skip' "$RUNNER_TEMP/zerocopy.log"; then
+            echo '::warning title=Zero-copy tests NOT run::This runner offers no Metal renderer.'
+            exit 0
+          fi
+          exit "$status"
+      - name: Check that only SDL 3 is linked
+        run: |
+          bash scripts/check-one-sdl.sh --self-test
+          bash scripts/check-one-sdl.sh plugins/target host/target modules/target client/target \
+            runtime/target examples/client/target host/examples/standalone/target
 
   windows:
     runs-on: windows-2025
@@ -254,6 +284,7 @@ jobs:
           PYTHONUTF8: '1'
         run: |
           set -e
+          echo "SDL $(pkg-config --modversion sdl3)"
           cargo test --manifest-path plugins/Cargo.toml --workspace --locked
           cargo build --manifest-path plugins/Cargo.toml --workspace --locked
           python -B examples/plugin-only/check_pacing.py --library plugins/target/debug/streaming_plugins.dll
