@@ -2,6 +2,8 @@
 
 F downloads and uploads planar video. Z draws imported VideoToolbox pictures through SDL's Metal renderer. M rebuilds PR #2's shader-based drawing approach on SDL 3 in this benchmark player. X decodes every frame and reuses the texture uploaded during warm-up. All four use HEVC hardware decoding, the same on-screen geometry, nearest filtering and the pacing fix.
 
+The measured result is in [RESULTS.md](RESULTS.md).
+
 ## Setup
 
 On macOS, start from a checkout of this branch with Xcode command-line tools, CMake, pkg-config, FreeType development files and Python 3.9 or newer. Use either mise with Rust 1.100.1 and CMake 3.31.12 available or rustup with Rust 1.100.1 and CMake on the path.
