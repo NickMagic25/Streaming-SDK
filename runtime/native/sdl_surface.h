@@ -1,6 +1,7 @@
 // VideoToolbox pictures drawn by SDL's own Metal renderer, without CPU pixels.
 // All calls but the last two belong on the render thread.
 // Statuses: 0 ok, 1 transient, <0 failure.
+// All players in the process share the four pictures and the counters.
 #pragma once
 #include <SDL3/SDL.h>
 #include <stdint.h>
