@@ -1982,6 +1982,25 @@ impl Output {
         ))
     }
 }
+/// SDL's software renderer converts BT.2020 in full range only. Show the other
+/// in BT.709, as SDL 2 did, with slightly wrong colours.
+fn drawable_colour(
+    renderer: *mut sdl3::sys::render::SDL_Renderer,
+    colour: SDL_Colorspace,
+) -> SDL_Colorspace {
+    use sdl3::sys::{pixels::*, render::SDL_GetRendererName};
+    // SAFETY: a live renderer. SDL returns NULL or a static name.
+    let name = unsafe { SDL_GetRendererName(renderer) };
+    let software = !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) } == c"software";
+    if software
+        && SDL_COLORSPACEMATRIX(colour) == SDL_MATRIX_COEFFICIENTS_BT2020_NCL
+        && SDL_COLORSPACERANGE(colour) == SDL_COLOR_RANGE_LIMITED
+    {
+        SDL_COLORSPACE_BT709_LIMITED
+    } else {
+        colour
+    }
+}
 /// A texture keeps its colourspace, which SDL 3 would guess from the size.
 fn picture_texture<T>(
     creator: &sdl3::render::TextureCreator<T>,
@@ -1989,6 +2008,7 @@ fn picture_texture<T>(
     colour: SDL_Colorspace,
 ) -> Result<Texture<'_>> {
     use sdl3::{render::ScaleMode, sys};
+    let colour = drawable_colour(creator.raw(), colour);
     // SAFETY: the renderer outlives its creator and the new texture.
     let mut texture = unsafe {
         let props = sys::properties::SDL_CreateProperties();
