@@ -1,0 +1,124 @@
+import copy
+import unittest
+
+import analysis as a
+
+
+LIB = "/pinned/lib"
+
+
+def fixture():
+    columns = list(a.BASE_COLUMNS) + ["import_wall", "import_cpu"]
+    row = [0] * len(columns)
+    for name, ns in (("import_wall", 35_000), ("draw_wall", 75_000), ("present_wall", 90_000)):
+        row[columns.index(name)] = ns
+    return {
+        "variant": "Z", "profile": "hevc", "mode": [2560, 1440, 120], "timers": 1,
+        "pacing": {"sched": 4, "precise": True, "hold_us": 3600, "burn_us": 0},
+        "frames": 4, "units": 4, "decoded": 4, "submitted": 4, "warmup_frames": 12,
+        "leases": {"acquired": 16, "released": 16},
+        "timebase": [2, 1],
+        "usage_start": {"at_ns": 99_000_000, "player": {"pid": 42, "user_ticks": 1, "system_ticks": 5}},
+        "usage_end": {"at_ns": 139_000_000, "player": {"pid": 42, "user_ticks": 2_000_001, "system_ticks": 5}},
+        "columns": columns, "rows": [list(row) for _ in range(4)],
+        "images": ["/pinned/lib/libSDL3.dylib", "/pinned/lib/libavcodec.62.dylib", "/usr/lib/libSystem.B.dylib"],
+        "details": {
+            "renderer": "metal", "video_driver": "cocoa", "sdl_version": 3_004_012, "fallbacks": 0,
+            "hardware_frames": 4, "geometry_changes": 0, "hidden_frames": 0,
+            "window_flags_start": 0x200, "window_flags_end": 0x200, "uploads": 0,
+            "drawables_acquired": 4, "drawables_missing_timestamps": 0,
+            "drawables": [[101_000_000, 0, 104_000_000], [110_000_000, 0, 0],
+                          [119_000_000, 0, 121_000_000], [127_000_000, 0, 129_000_000]],
+            "first_due_ns": 100_000_000, "destination": [448, 398, 2560, 1440],
+            "direct": {"imports": 4, "draws": 4, "no_pass": 0, "import_failed": 0, "cap_timeouts": 0,
+                       "live_after_drain": 0, "peak_live": 4,
+                       "session": {"no_pass": 0, "import_failed": 0, "cap_timeouts": 0,
+                                   "owners_created": 16, "owners_destroyed": 16}},
+        },
+    }
+
+
+class RawRuns(unittest.TestCase):
+    def validate(self, run):
+        a.validate(run, "Z", "1440p120", 4, 12, LIB)
+
+    def test_explicit_never_shown_counts_and_does_not_shift_latency_indices(self):
+        run = fixture()
+        self.validate(run)
+        result = a.metrics(run)
+        self.assertAlmostEqual(result["render_mean_ms"], 0.20)
+        self.assertAlmostEqual(result["cores"], 0.10)
+        self.assertAlmostEqual(result["cpu_ms_per_frame"], 1.0)
+        self.assertAlmostEqual(result["screen_latency_median_ms"], 4.0)
+        self.assertAlmostEqual(result["screen_gap_p99_ms"], 17.0)
+        self.assertAlmostEqual(result["screen_gap_sd_ms"], 4.5)
+        self.assertEqual(result["never_shown"], 1)
+
+    def test_bad_samples(self):
+        mutations = (
+            ("missing on-screen", lambda r: r["details"].update(drawables_missing_timestamps=1)),
+            ("hidden", lambda r: r["details"].update(window_flags_end=0x4)),
+            ("wrong renderer", lambda r: r["details"].update(renderer="software")),
+            ("expected SDL", lambda r: r["details"].update(sdl_version=3_004_020)),
+            ("fallback", lambda r: r["details"].update(fallbacks=1)),
+            ("wrong pacing", lambda r: r["pacing"].update(hold_us=5300)),
+            ("owners live", lambda r: r["details"]["direct"].update(live_after_drain=1)),
+            ("SDL 2", lambda r: r["images"].append("/pinned/lib/libSDL2-2.0.0.dylib")),
+            ("outside pinned", lambda r: r["images"].append("/opt/homebrew/Cellar/ffmpeg/x/lib/libswscale.9.dylib")),
+            ("incomplete run", lambda r: r.update(submitted=3)),
+            ("too few on-screen", lambda r: [row.__setitem__(2, 0) for row in r["details"]["drawables"]]),
+            ("transferred CPU pixels", lambda r: r["rows"][0].__setitem__(10, 1000)),
+        )
+        for message, mutate in mutations:
+            with self.subTest(message=message):
+                run = fixture()
+                mutate(run)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.validate(run)
+
+
+class SectionEight(unittest.TestCase):
+    def blocks(self):
+        sample = dict.fromkeys(a.LIMITS, 0.0)
+        sample["cores"] = 0.2
+        block = {(m, v): sample.copy() for m in a.MODES for v in a.VARIANTS}
+        block["4k120", "F"]["cores"] = 0.3
+        return [copy.deepcopy(block) for _ in range(a.BLOCKS)]
+
+    def test_all_limits_inclusive_and_every_excess_fails(self):
+        reference = dict.fromkeys(a.LIMITS, 1)
+        boundary = {key: 1 + limit for key, limit in a.LIMITS.items()}
+        self.assertEqual(a.compare(boundary, reference), {})
+        for key in boundary:
+            with self.subTest(key=key):
+                excess = boundary.copy()
+                excess[key] += 1 if key == "never_shown" else 0.00001
+                self.assertEqual(set(a.compare(excess, reference)), {key})
+
+    def test_one_failure_allowed_in_each_mode(self):
+        blocks = self.blocks()
+        blocks[0]["4k120", "Z"]["screen_gap_sd_ms"] = 0.09
+        blocks[1]["1440p120", "X"] = "SDL 2 loaded"
+        passed, lines = a.evaluate(blocks)
+        self.assertTrue(passed)
+        self.assertIn("1440p120 PASS 4/5", lines)
+        self.assertIn("4k120 PASS 4/5", lines)
+
+    def test_two_failures_in_either_mode_fail_overall(self):
+        blocks = self.blocks()
+        for block in blocks[:2]:
+            block["1440p120", "Z"]["never_shown"] = 2
+        self.assertFalse(a.evaluate(blocks)[0])
+
+    def test_missing_block_fails_and_median_paired_cpu_sanity_is_required(self):
+        self.assertFalse(a.evaluate(self.blocks()[:4])[0])
+        blocks = self.blocks()
+        for block in blocks[:3]:
+            block["4k120", "F"]["cores"] = 0.299
+        passed, lines = a.evaluate(blocks)
+        self.assertFalse(passed)
+        self.assertIn("4k120 CPU sanity FAIL", "\n".join(lines))
+
+
+if __name__ == "__main__":
+    unittest.main()
