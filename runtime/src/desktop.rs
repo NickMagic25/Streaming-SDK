@@ -8,7 +8,7 @@ use crate::plugins::{
     native::{Desktop, Plugins},
     packaged::{KEYS, MOUSE, TOUCH, key_claim},
 };
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 use sdl3::mouse::MouseButton;
 use sdl3::{
     event::{Event, WindowEvent},
@@ -399,11 +399,14 @@ impl Capture {
                     // SDL restores the old cursor when it leaves raw mode.
                     // Replay the first absolute move through normal SDL mapping.
                     if let Some((x, y)) = position {
-                        self.w
-                            .subsystem()
-                            .sdl()
-                            .mouse()
-                            .warp_mouse_in_window(&self.w, x as f32, y as f32);
+                        // SAFETY: the window is live and this is its event thread.
+                        unsafe {
+                            sdl3::sys::mouse::SDL_WarpMouseInWindow(
+                                self.w.raw(),
+                                x as f32,
+                                y as f32,
+                            );
+                        }
                     }
                 }
                 println!("[input] Hosted pointer mode changed, absolute={absolute}");
