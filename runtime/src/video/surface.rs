@@ -308,7 +308,9 @@ impl Direct {
         }
         // SAFETY: live context and its own renderer; NULL is the whole output.
         let status = unsafe { ml_surface_draw(self.ctx.get(), canvas.raw(), std::ptr::null()) };
-        self.current.set(true);
+        if matches!(status, OK | NO_PASS) {
+            self.current.set(true);
+        }
         match status {
             OK => Ok(Some(Drawn::Picture)),
             NO_PASS => Ok(Some(Drawn::NoPass)),

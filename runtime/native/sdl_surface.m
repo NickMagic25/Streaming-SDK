@@ -220,6 +220,7 @@ int32_t ml_surface_draw(MlSurface *surface, SDL_Renderer *renderer, const SDL_FR
     MlSurfaceContext *s = context(surface);
     if (!s->pending) return fail(s, ML_SURFACE_STATE, "no picture is pending");
     const int32_t status = draw_picture(s, renderer, s->pending, dst, &counters.drawn);
+    if (status < 0) return status;
     s->current = s->pending; // destroys the previous picture
     s->pending = nil;
     return status;
