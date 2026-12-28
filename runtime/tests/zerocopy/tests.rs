@@ -262,14 +262,15 @@ fn code(n: usize) -> (u8, u8, u8) {
 }
 
 pub fn stress() -> Outcome {
-    const FRAMES: usize = 10_000;
     const RECTS: usize = 200;
-    /// Frames drawn before anything is committed, at most the four permits.
+    /// Frames drawn with the GPU stalled, at most the four permits.
     const BATCH: usize = 4;
     const DW: usize = 640;
     const DH: usize = 360;
+    let frames: usize = 10_000;
     let screen = Screen::open(DW as i32, DH as i32)?;
     let surface = Surface::open(&screen, W, H, false)?;
+    let layer = unsafe { SDL_GetRenderMetalLayer(screen.renderer) };
     let pool = Pool::new(W, H, 6)?;
     let targets = (0..BATCH)
         .map(|_| screen.target(DW, DH))
@@ -307,17 +308,26 @@ pub fn stress() -> Outcome {
     };
     let dst = rect(0, 0, DW, DH);
     let mut n = 0;
-    while n < FRAMES {
+    while n < frames {
         if n % 50 == 49 {
-            // Several frames in one uncommitted command buffer: their pool
-            // buffers may only be refilled if something fails to hold them.
+            // With the GPU stalled, draw several pictures and then overwrite
+            // every buffer the pool will give: only unheld ones may come out.
+            let stall = Stall::new(layer);
             for (i, target) in targets.iter().enumerate() {
                 frame(n + i)?;
                 screen.bind(Some(target))?;
                 screen.clear();
                 surface.must_draw(dst)?;
-                screen.load(RECTS);
             }
+            screen.bind(None)?;
+            unsafe { ml_surface_drain(5) };
+            let mut spare = Vec::new();
+            while let Some(buffer) = pool.try_get()? {
+                buffer.fill(&Yuv::solid(W, H, (235, 16, 240)))?;
+                spare.push(buffer);
+            }
+            drop(spare);
+            drop(stall);
             for (i, target) in targets.iter().enumerate() {
                 screen.bind(Some(target))?;
                 let got = screen.read()?.rgb(DW / 2, DH / 2);
@@ -358,7 +368,7 @@ pub fn stress() -> Outcome {
         end.textures_destroyed - before.textures_destroyed,
         end.peak_live,
     );
-    if !wrong.is_empty() || timeouts != 0 || checked < n / 50 {
+    if !wrong.is_empty() || timeouts != 0 || checked < n / 50 * BATCH {
         return Err(format!(
             "{detail}; {}",
             wrong.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
@@ -370,6 +380,7 @@ pub fn stress() -> Outcome {
 pub fn lease_order() -> Outcome {
     let screen = Screen::open(320, 180)?;
     let surface = Surface::open(&screen, W, H, false)?;
+    let layer = unsafe { SDL_GetRenderMetalLayer(screen.renderer) };
     let dst = rect(0, 0, 320, 180);
     drained()?;
     let before = counts();
@@ -381,33 +392,35 @@ pub fn lease_order() -> Outcome {
         buffer.fill(&yuv)?;
         surface.must_import(buffer.0, BT709, 0)
     };
+    // SDL may commit a picture's command buffer long before present, so the
+    // promise is only that it is held while the GPU has not finished with it.
     let held = |pool: &Pool, when: &str, start: Counts| -> Result<(), String> {
+        unsafe { ml_surface_drain(100) };
         let now = counts();
         if now.owners_destroyed != start.owners_destroyed {
-            return Err(format!("{when}: the owner was destroyed"));
-        }
-        if unsafe { ml_surface_drain(0) } == 0 {
-            return Err(format!("{when}: no owner is live"));
+            return Err(format!(
+                "{when}: the owner was destroyed with the GPU stalled"
+            ));
         }
         if pool.try_get()?.is_some() {
             return Err(format!("{when}: the pool handed the picture out again"));
         }
         Ok(())
     };
-    let gone = |pool: &Pool, when: &str, start: Counts, owners: u64| -> Result<(), String> {
-        drained().map_err(|e| format!("{when}: {e}"))?;
-        let n = counts().owners_destroyed - start.owners_destroyed;
-        if n != owners {
-            return Err(format!("{when}: {n} owners destroyed, want {owners}"));
-        }
-        if pool.try_get()?.is_none() {
-            return Err(format!("{when}: the pool buffer is still held"));
+    let released = |pool: &Pool, when: &str| -> Result<(), String> {
+        let start = Instant::now();
+        while pool.try_get()?.is_none() {
+            if start.elapsed().as_secs() >= 1 {
+                return Err(format!("{when}: the picture was never released"));
+            }
+            unsafe { sys::timer::SDL_Delay(1) };
         }
         Ok(())
     };
 
-    // Drawn, then the slot dropped before present.
+    // Drawn, then the slot dropped.
     load(&one)?;
+    let stall = Stall::new(layer);
     screen.clear();
     surface.must_draw(dst)?;
     let start = counts();
@@ -416,9 +429,11 @@ pub fn lease_order() -> Outcome {
     if dropped != 1 {
         return Err(format!("reset destroyed {dropped} textures, want 1"));
     }
-    held(&one, "after draw and reset, before present", start)?;
     screen.present();
-    gone(&one, "after present", start, 1)?;
+    held(&one, "after draw, reset and present", start)?;
+    drop(stall);
+    released(&one, "after the draw")?;
+    drained()?;
 
     // The same for a redraw in a later command buffer.
     load(&one)?;
@@ -429,34 +444,35 @@ pub fn lease_order() -> Outcome {
     if unsafe { ml_surface_drain(0) } != 1 {
         return Err("the current picture was not kept after present".into());
     }
+    let stall = Stall::new(layer);
     screen.clear();
     surface.must_redraw(dst)?;
     let start = counts();
     surface.reset();
-    held(&one, "after redraw and reset, before present", start)?;
     screen.present();
-    gone(&one, "after the redraw's present", start, 1)?;
+    held(&one, "after redraw, reset and present", start)?;
+    drop(stall);
+    released(&one, "after the redraw")?;
+    drained()?;
 
-    // Replaced by a newer picture within one command buffer.
+    // Replaced by a newer picture.
+    let second = Pool::new(W, H, 1)?;
     load(&one)?;
+    let stall = Stall::new(layer);
     screen.clear();
     surface.must_draw(dst)?;
     let start = counts();
-    let second = Pool::new(W, H, 1)?;
     load(&second)?;
     surface.must_draw(dst)?;
-    held(&one, "after the next picture's draw, before present", start)?;
     screen.present();
-    screen.pump(100);
-    unsafe { ml_surface_drain(200) };
-    if counts().owners_destroyed - start.owners_destroyed != 1 || one.try_get()?.is_none() {
-        return Err("the replaced picture was not released by present".into());
-    }
+    held(&one, "after the next picture's draw and present", start)?;
+    drop(stall);
+    released(&one, "after being replaced")?;
     surface.reset();
     drained()?;
     drop(surface);
     balanced(before)?;
-    Ok("owner alive after draw/redraw/replace until present, gone after drain(1000)".into())
+    Ok("draw/redraw/replace: owner alive while the GPU is stalled, released after".into())
 }
 
 pub fn faults() -> Outcome {

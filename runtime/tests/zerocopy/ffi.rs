@@ -1,7 +1,10 @@
 //! The native contract (runtime/native/sdl_surface.h) and the CoreVideo calls
 //! needed to build synthetic pixel buffers.
 use sdl3::sys::{rect::SDL_FRect, render::SDL_Renderer};
-use std::ffi::{c_char, c_void};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    sync::atomic::{AtomicPtr, Ordering},
+};
 
 pub const OK: i32 = 0;
 pub const NO_PASS: i32 = 1;
@@ -154,10 +157,14 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
-    pub fn sel_registerName(name: *const c_char) -> *const c_void;
-    pub fn objc_msgSend();
-    pub fn objc_autoreleasePoolPush() -> *mut c_void;
-    pub fn objc_autoreleasePoolPop(pool: *mut c_void);
+    fn sel_registerName(name: *const c_char) -> *const c_void;
+    fn objc_msgSend();
+    fn object_getClass(object: *mut c_void) -> *mut c_void;
+    fn class_getInstanceMethod(class: *mut c_void, sel: *const c_void) -> *mut c_void;
+    fn method_setImplementation(method: *mut c_void, imp: *const c_void) -> *const c_void;
+    fn objc_release(object: *mut c_void);
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
 /// Autoreleased references die here, so lifetime checks do not depend on when
@@ -169,6 +176,114 @@ pub fn pooled<T>(body: impl FnOnce() -> T) -> T {
     value
 }
 
+fn selector(name: &CStr) -> *const c_void {
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+/// `objc_msgSend` as the signature `F`.
+///
+/// # Safety
+/// `F` must be the `extern "C"` signature of the method it is used to call.
+unsafe fn send<F: Copy>() -> F {
+    let send = objc_msgSend as unsafe extern "C" fn();
+    unsafe { std::mem::transmute_copy(&send) }
+}
+
+type Get = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+
+fn get(object: *mut c_void, name: &CStr) -> *mut c_void {
+    // SAFETY: only used for methods that take nothing and return an object.
+    unsafe { send::<Get>()(object, selector(name)) }
+}
+
+/// One replaced method, put back on drop.
+struct Swizzle {
+    method: *mut c_void,
+    original: *const c_void,
+}
+
+impl Swizzle {
+    fn new(object: *mut c_void, name: &CStr, hook: Get, original: &AtomicPtr<c_void>) -> Swizzle {
+        // SAFETY: the hook has the signature of the method it replaces.
+        unsafe {
+            let method = class_getInstanceMethod(object_getClass(object), selector(name));
+            assert!(!method.is_null(), "no method {name:?}");
+            let previous = method_setImplementation(method, hook as *const c_void);
+            original.store(previous.cast_mut(), Ordering::SeqCst);
+            Swizzle {
+                method,
+                original: previous,
+            }
+        }
+    }
+}
+
+impl Drop for Swizzle {
+    fn drop(&mut self) {
+        unsafe { method_setImplementation(self.method, self.original) };
+    }
+}
+
+fn original(slot: &AtomicPtr<c_void>) -> Get {
+    // SAFETY: stored from a method with this signature before the hook ran.
+    unsafe { std::mem::transmute::<*mut c_void, Get>(slot.load(Ordering::SeqCst)) }
+}
+
+static COMMAND_BUFFER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static EVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+unsafe extern "C" fn stalled_buffer(queue: *mut c_void, sel: *const c_void) -> *mut c_void {
+    type Wait = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, u64);
+    unsafe {
+        let buffer = original(&COMMAND_BUFFER)(queue, sel);
+        send::<Wait>()(
+            buffer,
+            selector(c"encodeWaitForEvent:value:"),
+            EVENT.load(Ordering::SeqCst),
+            1,
+        );
+        buffer
+    }
+}
+
+/// Every command buffer made while this lives waits on the GPU until it is
+/// dropped, so nothing SDL commits can finish early.
+pub struct Stall {
+    hook: Option<Swizzle>,
+    event: *mut c_void,
+}
+
+impl Stall {
+    pub fn new(layer: *mut c_void) -> Stall {
+        pooled(|| {
+            let device = get(layer, c"device");
+            let event = get(device, c"newSharedEvent");
+            assert!(!event.is_null(), "no shared event");
+            EVENT.store(event, Ordering::SeqCst);
+            // Only to learn the class SDL's command queue has.
+            let queue = get(device, c"newCommandQueue");
+            let hook = Swizzle::new(queue, c"commandBuffer", stalled_buffer, &COMMAND_BUFFER);
+            unsafe { objc_release(queue) };
+            Stall {
+                hook: Some(hook),
+                event,
+            }
+        })
+    }
+}
+
+impl Drop for Stall {
+    fn drop(&mut self) {
+        type Signal = unsafe extern "C" fn(*mut c_void, *const c_void, u64);
+        self.hook = None;
+        // SAFETY: a live MTLSharedEvent; command buffers keep it while they wait.
+        unsafe {
+            send::<Signal>()(self.event, selector(c"setSignaledValue:"), 1);
+            objc_release(self.event);
+        }
+    }
+}
+
 /// A CAMetalLayer without a device has no drawable, so SDL has no render pass.
 /// A minimised window does not cause that here.
 pub struct NoDrawable {
@@ -178,15 +293,8 @@ pub struct NoDrawable {
 
 impl NoDrawable {
     pub fn new(layer: *mut c_void) -> NoDrawable {
-        type Get = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
-        let send = objc_msgSend as unsafe extern "C" fn();
-        // SAFETY: `device` takes no arguments; the renderer keeps the device alive.
-        let device = pooled(|| unsafe {
-            std::mem::transmute::<unsafe extern "C" fn(), Get>(send)(
-                layer,
-                sel_registerName(c"device".as_ptr()),
-            )
-        });
+        // The renderer keeps the device alive.
+        let device = pooled(|| get(layer, c"device"));
         set_device(layer, std::ptr::null_mut());
         NoDrawable { layer, device }
     }
@@ -194,15 +302,8 @@ impl NoDrawable {
 
 fn set_device(layer: *mut c_void, device: *mut c_void) {
     type Set = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void);
-    let send = objc_msgSend as unsafe extern "C" fn();
     // SAFETY: `setDevice:` takes an MTLDevice or nil.
-    pooled(|| unsafe {
-        std::mem::transmute::<unsafe extern "C" fn(), Set>(send)(
-            layer,
-            sel_registerName(c"setDevice:".as_ptr()),
-            device,
-        )
-    });
+    pooled(|| unsafe { send::<Set>()(layer, selector(c"setDevice:"), device) });
 }
 
 impl Drop for NoDrawable {
