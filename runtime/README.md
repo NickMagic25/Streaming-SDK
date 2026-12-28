@@ -8,7 +8,7 @@ To keep an application filter or renderer, use `Endpoint::open_with` and set `"l
 
 ## Run without an application checkout
 
-From the SDK root on Linux, use a current Rust toolchain, C and C++ compilers, CMake, pkg-config, Python 3, and development packages for OpenSSL, SDL2, OpenGL, FFmpeg (avcodec, avutil and swscale), Opus and FreeType. Install ALSA and Wayland development packages for those integrations. For native PyroWave, install Vulkan headers and a Vulkan driver, qmake6, make, patch, glslc and glslangValidator. See the [Linux CI packages](../.github/workflows/sdk.yml).
+From the SDK root on Linux, use a current Rust toolchain, C and C++ compilers, CMake, pkg-config, Python 3, and development packages for OpenSSL, SDL 3 (3.4 or newer), OpenGL, FFmpeg (avcodec, avutil and swscale), Opus and FreeType. Install ALSA and Wayland development packages for those integrations. For native PyroWave, install Vulkan headers and a Vulkan driver, qmake6, make, patch, glslc and glslangValidator. See the [Linux CI packages](../.github/workflows/sdk.yml).
 
 ```sh
 cargo build --manifest-path examples/client/Cargo.toml --locked
@@ -152,7 +152,7 @@ The [paired playback check](tests/check-live-video.sh) runs a separate local Vib
 
 ## Verify on macOS
 
-With Xcode command-line tools and Rust installed, use Homebrew for CMake, pkg-config, OpenSSL 3, SDL2, FFmpeg, Opus and FreeType. The hardware check needs a compatible VideoToolbox device.
+With Xcode command-line tools and Rust installed, use Homebrew for CMake, pkg-config, OpenSSL 3, SDL 3 (3.4 or newer), FFmpeg, Opus and FreeType. The hardware check needs a compatible VideoToolbox device.
 
 ```sh
 export PATH="$(brew --prefix openssl@3)/bin:$PATH"
@@ -174,7 +174,7 @@ Build the [ARM64 dependencies](android/README.md), then package the [offline cli
 
 ## Verify on Windows
 
-Use an MSYS2 UCRT64 shell with Rust for the Windows GNU target, GCC, Ninja, CMake, pkg-config, SDL2, FFmpeg, OpenSSL and Opus. The standalone build uses the SDK's bundled transport. The optional Windows PyroWave DLL has a separate [MSVC build](../modules/client/pyro/build.cmd). It compiles the bundled codec, framing and compression with x64 MSVC, nmake and Qt 6 qmake. Run these commands in a 64-bit Developer Command Prompt. Set `M7_QMAKE` to the MSVC qmake executable if needed. Outside a Developer Command Prompt set `M7_VCVARS64` to the path of `vcvars64.bat`. The encoder and renderer checks need a Vulkan driver.
+Use an MSYS2 UCRT64 shell with Rust for the Windows GNU target, GCC, Ninja, CMake, pkg-config, SDL 3 (3.4 or newer), FFmpeg, OpenSSL and Opus. The standalone build uses the SDK's bundled transport. The optional Windows PyroWave DLL has a separate [MSVC build](../modules/client/pyro/build.cmd). It compiles the bundled codec, framing and compression with x64 MSVC, nmake and Qt 6 qmake. Run these commands in a 64-bit Developer Command Prompt. Set `M7_QMAKE` to the MSVC qmake executable if needed. Outside a Developer Command Prompt set `M7_VCVARS64` to the path of `vcvars64.bat`. The encoder and renderer checks need a Vulkan driver.
 
 ```bat
 call modules\client\pyro\build.cmd

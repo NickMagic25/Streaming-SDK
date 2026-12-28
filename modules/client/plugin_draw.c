@@ -134,9 +134,8 @@ M7PluginDraw *m7_draw_open_for(M7PluginManager *manager, const M7OpenV1 *info,
     args.backend = M7_DRAW_D3D11;
     args.device = draw->device = renderer;
 #else
-    SDL_RendererInfo driver;
-    if (SDL_GetRendererInfo(renderer, &driver) || !driver.name ||
-        strcmp(driver.name, M7_GL_ES ? "opengles2" : "opengl")) goto fail;
+    const char *driver = SDL_GetRendererName(renderer);
+    if (!driver || strcmp(driver, M7_GL_ES ? "opengles2" : "opengl")) goto fail;
     draw->stage = m7_gl_open(renderer);
     if (!draw->stage) goto fail;
     args.device = m7_gl_device(draw->stage);

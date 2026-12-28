@@ -11,7 +11,7 @@ wayland-scanner private-code "$xml" "$scratch/presentation-time.c"
 timing="$repo/runtime/native/protocols/commit-timing-v1.xml"
 wayland-scanner client-header "$timing" "$scratch/commit-timing-client.h"
 wayland-scanner private-code "$timing" "$scratch/commit-timing.c"
-read -r -a flags <<< "$(pkg-config --cflags --libs sdl2 wayland-client wayland-server)"
+read -r -a flags <<< "$(pkg-config --cflags --libs sdl3 wayland-client wayland-server)"
 cc -Wall -Wextra -Werror -I"$scratch" "$repo/runtime/native/tests/wayland_feedback.c" \
     "$scratch/presentation-time.c" "$scratch/commit-timing.c" -ldl "${flags[@]}" -o "$scratch/test"
 timeout 5s "$scratch/test" "$@" > "$scratch/result" 2> "$scratch/trace" || { cat "$scratch/trace" >&2; exit 1; }

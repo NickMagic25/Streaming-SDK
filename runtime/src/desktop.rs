@@ -7,8 +7,8 @@ use crate::plugins::{
     packaged::{KEYS, MOUSE, TOUCH, key_claim},
 };
 #[cfg(test)]
-use sdl2::mouse::MouseButton;
-use sdl2::{
+use sdl3::mouse::MouseButton;
+use sdl3::{
     event::{Event, WindowEvent},
     keyboard::{Keycode, Mod, Scancode},
     video::{FullscreenType, Window},
@@ -202,8 +202,41 @@ impl Link {
         }
     }
 }
+/// Key maps, plugin events and saved bindings keep SDL 2's number and name for
+/// each key. SDL 3 moved the media and system keys. None is a new SDL 3 key.
+fn classic(sc: Scancode) -> Option<(u32, &'static str)> {
+    use Scancode::*;
+    let n = sc as u32;
+    Some(match sc {
+        MediaNextTrack => (258, "AudioNext"),
+        MediaPreviousTrack => (259, "AudioPrev"),
+        MediaStop => (260, "AudioStop"),
+        MediaPlayPause | MediaPlay => (261, "AudioPlay"),
+        MediaSelect => (263, "MediaSelect"),
+        AcSearch | AcHome | AcBack | AcForward | AcStop | AcRefresh | AcBookmarks => {
+            (n - AcSearch as u32 + 268, sc.name())
+        }
+        MediaEject => (281, "Eject"),
+        Sleep => (282, "Sleep"),
+        MediaRewind => (285, "AudioRewind"),
+        MediaFastForward => (286, "AudioFastForward"),
+        _ if (Sleep as u32..SoftLeft as u32).contains(&n) => return None,
+        _ => (n, sc.name()),
+    })
+}
+pub(crate) fn show_cursor(on: bool) {
+    use sdl3::sys::mouse::*;
+    // SAFETY: called on the thread that owns the SDL video subsystem.
+    unsafe {
+        if on {
+            SDL_ShowCursor()
+        } else {
+            SDL_HideCursor()
+        }
+    };
+}
 fn vk(sc: Scancode) -> Option<u8> {
-    streaming_input::vk(sc as u32)
+    streaming_input::vk(classic(sc)?.0)
 }
 fn mods(m: Mod) -> i8 {
     i8::from(m.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD))
@@ -216,7 +249,7 @@ fn mods(m: Mod) -> i8 {
 enum Press {
     Key(i32),
     Button(u32),
-    Finger(i64),
+    Finger(u64),
 }
 /// M7_INPUT_* in media_provider.h.
 const WATCH: u32 = 1 << 4;
@@ -249,7 +282,8 @@ pub struct Capture {
     region: bool,
     cursor: bool,
     ignore: BTreeSet<i32>,
-    finger: Option<(i64, bool)>,
+    finger: Option<(u64, bool)>,
+    rest: (f32, f32), // relative motion not yet reported, below one unit
 }
 crate::plugins::builtin!(Capture, "sdl-desktop", "Desktop input", "desktop-input/1");
 
@@ -275,15 +309,15 @@ impl Capture {
             cursor: false,
             ignore: Default::default(),
             finger: None,
+            rest: (0., 0.),
         }
     }
     fn release(&mut self) {
         self.link.use_active(Held::release);
         if self.acquired {
             self.mappers.reset();
-            let mouse = self.w.subsystem().sdl().mouse();
-            mouse.set_relative_mouse_mode(false);
-            mouse.show_cursor(true);
+            self.relative(false);
+            show_cursor(true);
             self.w.set_mouse_grab(false);
             self.w.set_keyboard_grab(false);
             self.acquired = false;
@@ -293,17 +327,25 @@ impl Capture {
         self.pad_buttons = 0;
         self.pressed.clear();
         self.finger = None;
+        self.rest = (0., 0.);
+    }
+    /// Returns whether the pointer is now relative.
+    fn relative(&self, on: bool) -> bool {
+        use sdl3::sys::mouse::*;
+        // SAFETY: the capture holds a live window on the video thread.
+        unsafe {
+            SDL_SetWindowRelativeMouseMode(self.w.raw(), on);
+            SDL_GetWindowRelativeMouseMode(self.w.raw())
+        }
     }
     fn grab(&mut self) {
-        let mouse = self.w.subsystem().sdl().mouse();
-        mouse.set_relative_mouse_mode(!self.p.absolute);
+        let captured = self.relative(!self.p.absolute);
         // Some mobile SDL drivers cannot capture a relative pointer. Keep
         // mapper coordinates and position reports in the actual pointer mode.
-        #[cfg(any(target_os = "android", target_os = "macos"))]
-        if !self.p.absolute && !mouse.relative_mouse_mode() {
+        if cfg!(any(target_os = "android", target_os = "macos")) && !self.p.absolute && !captured {
             self.p.absolute = true;
         }
-        mouse.show_cursor(self.p.absolute && self.cursor);
+        show_cursor(self.p.absolute && self.cursor);
         self.w.set_mouse_grab(self.region || !self.p.absolute);
         self.w.set_keyboard_grab(
             self.p.grab == 2
@@ -405,7 +447,7 @@ impl Capture {
             | Event::KeyUp {
                 scancode: Some(s), ..
             } => {
-                key = key_claim(s.name());
+                key = key_claim(classic(*s).map_or("", |c| c.1));
                 &[&key, KEYS]
             }
             Event::MouseButtonDown { .. }
@@ -439,12 +481,9 @@ impl Capture {
         };
         let focus = || self.panels.iter().find(|p| p.focus);
         // Relative motion has no position, so only an open panel can take it.
-        let mouse = |x: i32, y: i32| {
+        let mouse = |x: f32, y: f32| {
             if self.p.absolute {
-                at(
-                    x as f32 / size.0.max(1) as f32,
-                    y as f32 / size.1.max(1) as f32,
-                )
+                at(x / size.0.max(1) as f32, y / size.1.max(1) as f32)
             } else {
                 focus()
             }
@@ -559,12 +598,14 @@ impl Capture {
             }
             Keycode::X => {
                 self.release();
-                let t = if self.w.fullscreen_state() == FullscreenType::Off {
-                    FullscreenType::Desktop
+                let on = self.w.fullscreen_state() == FullscreenType::Off;
+                // Come back as a desktop-sized window, not in an exclusive mode.
+                let mode = if on {
+                    self.w.set_display_mode(None)
                 } else {
-                    FullscreenType::Off
+                    Ok(())
                 };
-                if let Err(e) = self.w.set_fullscreen(t) {
+                if let Err(e) = mode.and_then(|()| self.w.set_fullscreen(on)) {
                     crate::incident::warn(
                         "input.window-mode",
                         "Window mode change failed",
@@ -572,10 +613,11 @@ impl Capture {
                         "Previous mode retained",
                     )
                 }
+                self.w.sync();
             }
             Keycode::D => {
                 self.release();
-                self.w.minimize()
+                self.w.minimize();
             }
             Keycode::M => {
                 self.release();
@@ -607,9 +649,28 @@ impl Capture {
             _ => (),
         }
     }
+    /// SDL reports fractions of a unit. Reports are whole, so carry the rest.
+    fn whole(&mut self, e: &Event) -> Option<Event> {
+        let mut e = e.clone();
+        let Event::MouseMotion {
+            x, y, xrel, yrel, ..
+        } = &mut e
+        else {
+            return None;
+        };
+        (*x, *y) = (x.trunc(), y.trunc());
+        for (rel, rest) in [(xrel, &mut self.rest.0), (yrel, &mut self.rest.1)] {
+            let sum = *rel + *rest;
+            *rel = sum.trunc();
+            *rest = sum - *rel;
+        }
+        Some(e)
+    }
     // Returns true only for locally consumed events. The session owner handles Q/E/F/S.
     pub fn event(&mut self, e: &Event) -> bool {
         use Event::*;
+        let whole = self.whole(e);
+        let e = whole.as_ref().unwrap_or(e);
         match *e {
             // SDL can leave the window focused across an activity pause.
             AppWillEnterBackground { .. } | AppDidEnterBackground { .. } => {
@@ -645,7 +706,7 @@ impl Capture {
                 let action = if session {
                     None
                 } else if let Some(action) =
-                    policy::shortcut(k.into_i32()).and_then(|v| Keycode::from_i32(v.into()))
+                    policy::shortcut(k as i32).and_then(|v| Keycode::from_u32(v.into()))
                 {
                     Some(action)
                 } else {
@@ -711,10 +772,10 @@ impl Capture {
                 ..
             } if which != u32::MAX => {
                 if self.p.absolute {
-                    self.position(x, y)
-                } else {
+                    self.position(x as i32, y as i32)
+                } else if (xrel, yrel) != (0., 0.) {
                     self.link
-                        .use_active(|h| h.output.relative(short(xrel), short(yrel)))
+                        .use_active(|h| h.output.relative(short(xrel as i32), short(yrel as i32)))
                 }
                 true
             }
@@ -730,7 +791,11 @@ impl Capture {
                 self.click(n, matches!(e, MouseButtonDown { .. }));
                 true
             }
-            MouseWheel { x, y, .. } => {
+            MouseWheel {
+                integer_x: x,
+                integer_y: y,
+                ..
+            } => {
                 self.scroll(
                     policy::wheel(x, self.p.reverse),
                     policy::wheel(y, self.p.reverse),
@@ -813,6 +878,23 @@ mod tests {
         assert!(keys.is_empty());
         assert_eq!(vk(Scancode::A), Some(65));
     }
+    /// Saved bindings hold these names, whatever SDL calls the key today.
+    #[test]
+    fn keys_keep_the_names_saved_bindings_use() {
+        let listed: BTreeSet<_> = include_str!("../../plugins/src/plugins/scancodes.txt")
+            .lines()
+            .collect();
+        let named: BTreeSet<_> = (4..=290)
+            .filter_map(Scancode::from_i32)
+            .filter_map(classic)
+            .map(|(_, name)| name)
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert_eq!(named.difference(&listed).collect::<Vec<_>>(), [&""; 0]);
+        assert_eq!(classic(Scancode::MediaPlayPause), Some((261, "AudioPlay")));
+        assert_eq!(classic(Scancode::AcBookmarks), Some((274, "AC Bookmarks")));
+        assert_eq!(classic(Scancode::AcSave), None);
+    }
     #[cfg(target_os = "linux")]
     fn mapper(
         root: &std::path::Path,
@@ -887,7 +969,7 @@ mod tests {
         );
         mapper(root, "mouse", &[MOUSE], "", [pass; 3]);
 
-        let sdl = sdl2::init().unwrap();
+        let sdl = sdl3::init().unwrap();
         let window = sdl
             .video()
             .unwrap()
@@ -922,8 +1004,14 @@ mod tests {
         assert!(c.acquired);
 
         let key = |s: Scancode, down: bool| {
-            let (timestamp, window_id, keycode, scancode, keymod, repeat) =
-                (0, 1, Keycode::from_scancode(s), Some(s), Mod::NOMOD, false);
+            let (timestamp, window_id, keycode, scancode, keymod, repeat) = (
+                0,
+                1,
+                Keycode::from_scancode(s, Mod::NOMOD, false),
+                Some(s),
+                Mod::NOMOD,
+                false,
+            );
             if down {
                 Event::KeyDown {
                     timestamp,
@@ -932,6 +1020,8 @@ mod tests {
                     scancode,
                     keymod,
                     repeat,
+                    which: 1,
+                    raw: 0,
                 }
             } else {
                 Event::KeyUp {
@@ -941,12 +1031,14 @@ mod tests {
                     scancode,
                     keymod,
                     repeat,
+                    which: 1,
+                    raw: 0,
                 }
             }
         };
-        let button = |x: i32, down: bool| {
+        let button = |x: f32, down: bool| {
             let (timestamp, window_id, which, mouse_btn, clicks, y) =
-                (0, 1, 1, MouseButton::Left, 1, 200);
+                (0, 1, 1, MouseButton::Left, 1, 200.);
             if down {
                 Event::MouseButtonDown {
                     timestamp,
@@ -969,15 +1061,15 @@ mod tests {
                 }
             }
         };
-        let motion = |x: i32| Event::MouseMotion {
+        let motion = |x: f32| Event::MouseMotion {
             timestamp: 0,
             window_id: 1,
             which: 1,
-            mousestate: sdl2::mouse::MouseState::from_sdl_state(0),
+            mousestate: sdl3::mouse::MouseState::from_sdl_state(0),
             x,
-            y: 200,
-            xrel: 1,
-            yrel: 0,
+            y: 200.,
+            xrel: 1.,
+            yrel: 0.,
         };
         // Who saw the event, and how many reports the host got.
         let send = |c: &mut Capture, e: Event| {
@@ -1001,17 +1093,17 @@ mod tests {
         check(&mut c, key(Scancode::F8, true), "watch? menu", 0);
         check(&mut c, key(Scancode::F8, false), "watch? menu", 0);
         // Passed on by everyone, so the host gets the plain click.
-        check(&mut c, button(200, true), "watch? mouse", 1);
-        check(&mut c, button(200, false), "watch? mouse", 1);
+        check(&mut c, button(200., true), "watch? mouse", 1);
+        check(&mut c, button(200., false), "watch? mouse", 1);
         assert!(c.clicked.is_none());
 
         // Mobile lifecycle events can arrive with no window focus change.
-        check(&mut c, button(200, true), "watch? mouse", 1);
+        check(&mut c, button(200., true), "watch? mouse", 1);
         c.event(&Event::AppWillEnterBackground { timestamp: 1 });
         c.event(&Event::AppDidEnterBackground { timestamp: 2 });
         c.sync();
         assert!(!c.acquired && !c.input_focused());
-        assert!(!c.event(&button(200, true)));
+        assert!(!c.event(&button(200., true)));
         assert_eq!(sent.lock().unwrap().len(), 2); // press and one release
         c.event(&Event::AppDidEnterForeground { timestamp: 3 });
         assert!(c.acquired && c.input_focused());
@@ -1028,15 +1120,15 @@ mod tests {
         check(&mut c, key(Scancode::A, true), "watch? menu!", 0);
         // Not the end of a press that began before it, or the key would stick.
         check(&mut c, key(Scancode::D, false), "watch? macro layout", 1);
-        check(&mut c, motion(200), "watch? menu!", 0);
-        check(&mut c, motion(20), "watch? mouse", 1);
-        check(&mut c, button(200, true), "watch? menu!", 0);
+        check(&mut c, motion(200.), "watch? menu!", 0);
+        check(&mut c, motion(20.), "watch? mouse", 1);
+        check(&mut c, button(200., true), "watch? menu!", 0);
         assert_eq!(c.clicked.take().as_deref(), Some(".menu"));
-        check(&mut c, motion(20), "watch? menu!", 0); // still dragging
-        check(&mut c, button(20, false), "watch? menu!", 0);
-        check(&mut c, button(20, true), "watch? mouse", 1);
-        check(&mut c, motion(200), "watch? mouse", 1);
-        check(&mut c, button(200, false), "watch? mouse", 1);
+        check(&mut c, motion(20.), "watch? menu!", 0); // still dragging
+        check(&mut c, button(20., false), "watch? menu!", 0);
+        check(&mut c, button(20., true), "watch? mouse", 1);
+        check(&mut c, motion(200.), "watch? mouse", 1);
+        check(&mut c, button(200., false), "watch? mouse", 1);
         assert!(c.clicked.is_none());
         // Closed again before the key came up.
         c.panels(&[]);

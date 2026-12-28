@@ -14,8 +14,8 @@ work=$(cd "$work" && pwd -P)
 package="$work/package"
 mkdir -m 700 "$work/data" "$work/empty" "$package"
 unset STREAMING_MODULES
-flags="-std=c11 -Wall -Wextra -Werror -Iclient/include $(pkg-config --cflags sdl2)"
-libs=$(pkg-config --libs sdl2)
+flags="-std=c11 -Wall -Wextra -Werror -Iclient/include $(pkg-config --cflags sdl3)"
+libs=$(pkg-config --libs sdl3)
 driver=opengl
 if [ "$(uname -s)" = Darwin ]; then
     libs="$libs -framework OpenGL"

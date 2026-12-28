@@ -48,4 +48,4 @@ Use [resource registrations](include/streaming_resources.h) for all device objec
 
 ## Replay test
 
-Run `STREAMING_REPAIR_SCENARIO=1 tests/peers/check.sh` from `abi` against a Linux shared library with `viewer-managers` and the other peer domains enabled. CMake, OpenGL and SDL2 development files are required to build the SDK's repair provider. The test compares the selected language bindings with direct C calls on the same provider across 310 synthetic 4K timing samples. It exercises scheduling and shader decisions without rendering pixels or measuring a display.
+Run `STREAMING_REPAIR_SCENARIO=1 tests/peers/check.sh` from `abi` against a Linux shared library with `viewer-managers` and the other peer domains enabled. CMake, OpenGL and SDL 3 development files are required to build the SDK's repair provider. The test compares the selected language bindings with direct C calls on the same provider across 310 synthetic 4K timing samples. It exercises scheduling and shader decisions without rendering pixels or measuring a display.

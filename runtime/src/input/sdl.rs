@@ -1,26 +1,26 @@
-//! SDL2 is already shipped with the viewer. Use its mapped buttons (A/B/X/Y
-//! are positional) and let the existing GameStream sink present player one.
+//! SDL is already shipped with the viewer. Use its mapped buttons (south, east,
+//! west and north are positional) and let the existing GameStream sink present player one.
 use super::{Contact, Family, Pad, Sample, Touchpad};
-use sdl2::sys::{self, SDL_GameControllerAxis as Axis, SDL_GameControllerButton as Button};
-use std::{ffi::CStr, ptr::NonNull};
+use sdl3::sys::{gamepad::*, hints::*, init::*, joystick::*, power::*, sensor::*};
+use std::ptr::NonNull;
 use streaming_input::sdl::{MoonlightGamepad, SdlGamepad, SdlModel};
 
 #[cfg(sdl_controllers)]
 unsafe extern "C" {
     fn ml_pad_feedback_select(
-        handle: *mut sys::SDL_GameController,
+        handle: *mut SDL_Gamepad,
         is_dualsense: i32,
         capabilities: *mut u16,
         owner: *mut u64,
     );
-    fn ml_pad_feedback_remove(handle: *mut sys::SDL_GameController);
+    fn ml_pad_feedback_remove(handle: *mut SDL_Gamepad);
     fn ml_pad_feedback_reset();
     fn ml_pad_motion_rate(kind: u8) -> u16;
 }
 
 struct Controller {
-    id: sys::SDL_JoystickID,
-    handle: NonNull<sys::SDL_GameController>,
+    id: SDL_JoystickID,
+    handle: NonNull<SDL_Gamepad>,
     model: SdlModel,
     #[cfg(sdl_controllers)]
     supported_buttons: u32,
@@ -38,9 +38,8 @@ struct Sensor {
 
 #[cfg(sdl_controllers)]
 impl Sensor {
-    fn read(&mut self, handle: *mut sys::SDL_GameController, i: usize) -> Option<[f32; 3]> {
+    fn read(&mut self, handle: *mut SDL_Gamepad, i: usize) -> Option<[f32; 3]> {
         use std::time::{Duration, Instant};
-        use sys::{SDL_SensorType::*, SDL_bool::*};
         let kind = [SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO][i];
         let rate = unsafe { ml_pad_motion_rate(i as u8 + 1) };
         if rate != self.rate {
@@ -48,15 +47,14 @@ impl Sensor {
             self.next = None;
             self.value = None;
         }
-        if unsafe { sys::SDL_GameControllerHasSensor(handle, kind) } != SDL_TRUE {
+        if !unsafe { SDL_GamepadHasSensor(handle, kind) } {
             return None;
         }
-        let enabled = unsafe { sys::SDL_GameControllerIsSensorEnabled(handle, kind) } == SDL_TRUE;
+        let enabled = unsafe { SDL_GamepadSensorEnabled(handle, kind) };
         if (rate != 0) != enabled {
             self.next = None;
             self.value = None;
-            let enable = if rate != 0 { SDL_TRUE } else { SDL_FALSE };
-            if unsafe { sys::SDL_GameControllerSetSensorEnabled(handle, kind, enable) } != 0 {
+            if !unsafe { SDL_SetGamepadSensorEnabled(handle, kind, rate != 0) } {
                 return None;
             }
         }
@@ -68,9 +66,7 @@ impl Sensor {
             // Match M6's millisecond decimation and axis units.
             self.next = Some(now + Duration::from_millis(1000u64.div_ceil(rate.into())));
             let mut value = [0.0f32; 3];
-            if unsafe { sys::SDL_GameControllerGetSensorData(handle, kind, value.as_mut_ptr(), 3) }
-                == 0
-            {
+            if unsafe { SDL_GetGamepadSensorData(handle, kind, value.as_mut_ptr(), 3) } {
                 self.value = Some(if i == 1 {
                     value.map(f32::to_degrees)
                 } else {
@@ -83,18 +79,18 @@ impl Sensor {
 }
 
 #[cfg(sdl_controllers)]
-fn battery(level: sys::SDL_JoystickPowerLevel) -> Option<(u8, u8)> {
-    use sys::SDL_JoystickPowerLevel::*;
-    // M6's SDL2 mapping: there is no exact percentage, particularly on USB.
-    Some(match level {
-        SDL_JOYSTICK_POWER_UNKNOWN => (0, 255),
-        SDL_JOYSTICK_POWER_WIRED => (3, 255),
-        SDL_JOYSTICK_POWER_EMPTY => (2, 5),
-        SDL_JOYSTICK_POWER_LOW => (2, 20),
-        SDL_JOYSTICK_POWER_MEDIUM => (2, 50),
-        SDL_JOYSTICK_POWER_FULL => (2, 90),
-        _ => return None,
-    })
+fn battery(state: SDL_PowerState, percent: i32) -> (u8, u8) {
+    // M6's coarse levels: many pads report no exact percentage.
+    match (state, percent) {
+        (SDL_POWERSTATE_NO_BATTERY | SDL_POWERSTATE_CHARGING | SDL_POWERSTATE_CHARGED, _) => {
+            (3, 255)
+        }
+        (SDL_POWERSTATE_ON_BATTERY, 0..=5) => (2, 5),
+        (SDL_POWERSTATE_ON_BATTERY, 6..=20) => (2, 20),
+        (SDL_POWERSTATE_ON_BATTERY, 21..=70) => (2, 50),
+        (SDL_POWERSTATE_ON_BATTERY, 71..) => (2, 90),
+        _ => (0, 255),
+    }
 }
 
 const DUALSENSE: &str = "SDL DualSense";
@@ -115,33 +111,32 @@ fn identity(model: SdlModel) -> (Family, &'static str) {
 
 // Use the same selection for capability discovery and polling. Guide is local
 // to the viewer. Applications using SdlGamepad directly can still forward it.
-fn mapped_buttons(mut include: impl FnMut(Button) -> bool) -> u32 {
-    use Button::*;
+fn mapped_buttons(mut include: impl FnMut(SDL_GamepadButton) -> bool) -> u32 {
     let mut bits = 0;
     for button in [
-        SDL_CONTROLLER_BUTTON_DPAD_UP,
-        SDL_CONTROLLER_BUTTON_DPAD_DOWN,
-        SDL_CONTROLLER_BUTTON_DPAD_LEFT,
-        SDL_CONTROLLER_BUTTON_DPAD_RIGHT,
-        SDL_CONTROLLER_BUTTON_START,
-        SDL_CONTROLLER_BUTTON_BACK,
-        SDL_CONTROLLER_BUTTON_LEFTSTICK,
-        SDL_CONTROLLER_BUTTON_RIGHTSTICK,
-        SDL_CONTROLLER_BUTTON_LEFTSHOULDER,
-        SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,
-        SDL_CONTROLLER_BUTTON_A,
-        SDL_CONTROLLER_BUTTON_B,
-        SDL_CONTROLLER_BUTTON_X,
-        SDL_CONTROLLER_BUTTON_Y,
-        SDL_CONTROLLER_BUTTON_TOUCHPAD,
-        SDL_CONTROLLER_BUTTON_MISC1,
-        SDL_CONTROLLER_BUTTON_PADDLE1,
-        SDL_CONTROLLER_BUTTON_PADDLE2,
-        SDL_CONTROLLER_BUTTON_PADDLE3,
-        SDL_CONTROLLER_BUTTON_PADDLE4,
+        SDL_GAMEPAD_BUTTON_DPAD_UP,
+        SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+        SDL_GAMEPAD_BUTTON_DPAD_LEFT,
+        SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
+        SDL_GAMEPAD_BUTTON_START,
+        SDL_GAMEPAD_BUTTON_BACK,
+        SDL_GAMEPAD_BUTTON_LEFT_STICK,
+        SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+        SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+        SDL_GAMEPAD_BUTTON_SOUTH,
+        SDL_GAMEPAD_BUTTON_EAST,
+        SDL_GAMEPAD_BUTTON_WEST,
+        SDL_GAMEPAD_BUTTON_NORTH,
+        SDL_GAMEPAD_BUTTON_TOUCHPAD,
+        SDL_GAMEPAD_BUTTON_MISC1,
+        SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,
+        SDL_GAMEPAD_BUTTON_LEFT_PADDLE1,
+        SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,
+        SDL_GAMEPAD_BUTTON_LEFT_PADDLE2,
     ] {
         if include(button) {
-            bits |= 1 << (button as u32);
+            bits |= 1 << button.0;
         }
     }
     bits
@@ -152,17 +147,15 @@ impl Controller {
         let handle = self.handle.as_ptr();
         let mut sample = SdlGamepad::default();
         // SAFETY: the handle remains open and SDL's joystick lock keeps the sample coherent.
-        sample.buttons = mapped_buttons(|button| unsafe {
-            sys::SDL_GameControllerGetButton(handle, button) != 0
-        });
-        let axis = |a| unsafe { sys::SDL_GameControllerGetAxis(handle, a) };
+        sample.buttons = mapped_buttons(|button| unsafe { SDL_GetGamepadButton(handle, button) });
+        let axis = |a| unsafe { SDL_GetGamepadAxis(handle, a) };
         sample.axes = [
-            axis(Axis::SDL_CONTROLLER_AXIS_LEFTX),
-            axis(Axis::SDL_CONTROLLER_AXIS_LEFTY),
-            axis(Axis::SDL_CONTROLLER_AXIS_RIGHTX),
-            axis(Axis::SDL_CONTROLLER_AXIS_RIGHTY),
-            axis(Axis::SDL_CONTROLLER_AXIS_TRIGGERLEFT),
-            axis(Axis::SDL_CONTROLLER_AXIS_TRIGGERRIGHT),
+            axis(SDL_GAMEPAD_AXIS_LEFTX),
+            axis(SDL_GAMEPAD_AXIS_LEFTY),
+            axis(SDL_GAMEPAD_AXIS_RIGHTX),
+            axis(SDL_GAMEPAD_AXIS_RIGHTY),
+            axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
+            axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER),
         ];
         let MoonlightGamepad {
             buttons,
@@ -181,10 +174,10 @@ impl Controller {
     }
     fn touchpad(&self, index: i32) -> Option<Touchpad> {
         let handle = self.handle.as_ptr();
-        if unsafe { sys::SDL_GameControllerGetNumTouchpads(handle) } <= index {
+        if unsafe { SDL_GetNumGamepadTouchpads(handle) } <= index {
             return None;
         }
-        let count = unsafe { sys::SDL_GameControllerGetNumTouchpadFingers(handle, index) };
+        let count = unsafe { SDL_GetNumGamepadTouchpadFingers(handle, index) };
         if count <= 0 {
             return None;
         }
@@ -192,14 +185,14 @@ impl Controller {
             if i as i32 >= count {
                 return None;
             }
-            let mut down = 0;
+            let mut down = false;
             let mut contact = Contact {
                 x: 0.0,
                 y: 0.0,
                 pressure: 0.0,
             };
-            let result = unsafe {
-                sys::SDL_GameControllerGetTouchpadFinger(
+            let read = unsafe {
+                SDL_GetGamepadTouchpadFinger(
                     handle,
                     index,
                     i as i32,
@@ -209,10 +202,10 @@ impl Controller {
                     &mut contact.pressure,
                 )
             };
-            (result == 0 && down != 0).then_some(contact)
+            (read && down).then_some(contact)
         });
         Some(Touchpad {
-            device: self.id,
+            device: self.id.0 as i32,
             fingers,
         })
     }
@@ -220,11 +213,11 @@ impl Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        // SAFETY: close exactly the reference obtained in SDL_GameControllerOpen.
+        // SAFETY: close exactly the reference obtained in SDL_OpenGamepad.
         unsafe {
             #[cfg(sdl_controllers)]
             ml_pad_feedback_remove(self.handle.as_ptr());
-            sys::SDL_GameControllerClose(self.handle.as_ptr());
+            SDL_CloseGamepad(self.handle.as_ptr());
         }
     }
 }
@@ -232,20 +225,35 @@ impl Drop for Controller {
 struct JoystickLock;
 impl JoystickLock {
     fn acquire() -> Self {
-        unsafe { sys::SDL_LockJoysticks() };
+        unsafe { SDL_LockJoysticks() };
         Self
     }
 }
 impl Drop for JoystickLock {
     fn drop(&mut self) {
-        unsafe { sys::SDL_UnlockJoysticks() };
+        unsafe { SDL_UnlockJoysticks() };
+    }
+}
+
+/// Instance IDs of the attached devices with a gamepad mapping.
+fn gamepads() -> Vec<SDL_JoystickID> {
+    let mut count = 0;
+    // SAFETY: SDL returns an array of count IDs, or NULL, for us to free.
+    unsafe {
+        let ids = SDL_GetGamepads(&mut count);
+        if ids.is_null() {
+            return Vec::new();
+        }
+        let list = std::slice::from_raw_parts(ids, count as usize).to_vec();
+        sdl3::sys::stdinc::SDL_free(ids.cast());
+        list
     }
 }
 
 pub struct Pads {
     controllers: Vec<Controller>,
     #[cfg(sdl_controllers)]
-    selected: Option<sys::SDL_JoystickID>,
+    selected: Option<SDL_JoystickID>,
 }
 impl Pads {
     pub fn open() -> Result<Self, String> {
@@ -259,38 +267,23 @@ impl Pads {
         // thread; the transport worker receives only plain sampled state.
         // Still read physical state in the background for the local chord.
         unsafe {
-            sys::SDL_SetHint(
-                sys::SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS
-                    .as_ptr()
-                    .cast(),
-                c"1".as_ptr(),
-            );
+            SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
             // DualSense over Bluetooth needs enhanced reports for touch.
-            // Set the SDL2 hint (also understood by SDL2-compat) before opening pads.
-            sys::SDL_SetHint(
-                sys::SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE.as_ptr().cast(),
-                c"1".as_ptr(),
-            );
-            sys::SDL_SetHint(
-                sys::SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE.as_ptr().cast(),
-                c"1".as_ptr(),
-            );
-            sys::SDL_SetHint(c"SDL_JOYSTICK_ENHANCED_REPORTS".as_ptr(), c"1".as_ptr());
+            // Set the hint before opening pads.
+            SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, c"1".as_ptr());
             // Respect application hints and environment overrides. Mobile
             // apps decide when to request Bluetooth access themselves.
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            sys::SDL_SetHintWithPriority(
-                sys::SDL_HINT_JOYSTICK_HIDAPI_STEAM.as_ptr().cast(),
+            SDL_SetHintWithPriority(
+                SDL_HINT_JOYSTICK_HIDAPI_STEAM,
                 c"1".as_ptr(),
-                sys::SDL_HintPriority::SDL_HINT_DEFAULT,
+                SDL_HINT_DEFAULT,
             );
-            if sys::SDL_InitSubSystem(sys::SDL_INIT_GAMECONTROLLER) != 0 {
-                return Err(CStr::from_ptr(sys::SDL_GetError())
-                    .to_string_lossy()
-                    .into_owned());
+            if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
+                return Err(sdl3::get_error().to_string());
             }
-            // Don't disable the entire joystick/gamepad event groups: SDL2
-            // maps that to SDL3's flags, including device add/remove events.
+            // Don't disable the entire joystick/gamepad event groups: those
+            // flags also cover device add/remove events.
             // The viewer drains events; polling below still reads the state.
         }
         Ok(Self {
@@ -306,34 +299,29 @@ impl Pads {
 
     fn read_matching(
         &mut self,
-        matches: impl Fn(sys::SDL_JoystickID) -> bool,
+        matches: impl Fn(SDL_JoystickID) -> bool,
     ) -> (Sample, Option<&'static str>) {
         // SAFETY: the subsystem is live; update cached state and discover
-        // hotplug explicitly. Lock device indexes across enumeration and open.
-        unsafe { sys::SDL_GameControllerUpdate() };
+        // hotplug explicitly. Lock the device list across enumeration and open.
+        unsafe { SDL_UpdateGamepads() };
         let lock = JoystickLock::acquire();
         // Retiring feedback can join the PCM worker, which may be using SDL.
         let retired: Vec<_> = self
             .controllers
             .extract_if(.., |pad| unsafe {
-                sys::SDL_GameControllerGetAttached(pad.handle.as_ptr()) != sys::SDL_bool::SDL_TRUE
+                !SDL_GamepadConnected(pad.handle.as_ptr())
             })
             .collect();
-        for index in 0..unsafe { sys::SDL_NumJoysticks() } {
-            let id = unsafe { sys::SDL_JoystickGetDeviceInstanceID(index) };
-            if id < 0
-                || !matches(id)
-                || self.controllers.iter().any(|pad| pad.id == id)
-                || unsafe { sys::SDL_IsGameController(index) != sys::SDL_bool::SDL_TRUE }
-            {
+        for id in gamepads() {
+            if !matches(id) || self.controllers.iter().any(|pad| pad.id == id) {
                 continue;
             }
-            if let Some(handle) = NonNull::new(unsafe { sys::SDL_GameControllerOpen(index) }) {
+            if let Some(handle) = NonNull::new(unsafe { SDL_OpenGamepad(id) }) {
                 let model = unsafe {
-                    SdlModel::from_sdl2(
-                        sys::SDL_GameControllerGetType(handle.as_ptr()) as i32,
-                        sys::SDL_GameControllerGetVendor(handle.as_ptr()),
-                        sys::SDL_GameControllerGetProduct(handle.as_ptr()),
+                    SdlModel::from_sdl3(
+                        SDL_GetGamepadType(handle.as_ptr()).0,
+                        SDL_GetGamepadVendor(handle.as_ptr()),
+                        SDL_GetGamepadProduct(handle.as_ptr()),
                     )
                 };
                 // Keep the standard buttons available for desktop mappings.
@@ -341,8 +329,7 @@ impl Pads {
                 #[cfg(sdl_controllers)]
                 let supported_buttons = SdlGamepad {
                     buttons: mapped_buttons(|button| unsafe {
-                        sys::SDL_GameControllerHasButton(handle.as_ptr(), button)
-                            == sys::SDL_bool::SDL_TRUE
+                        SDL_GamepadHasButton(handle.as_ptr(), button)
                     }),
                     ..Default::default()
                 }
@@ -426,9 +413,9 @@ impl Pads {
         if let Some(pad) = selected {
             result.buttons = pad.supported_buttons;
             result.motion = std::array::from_fn(|i| pad.sensors[i].read(handle, i));
-            result.battery = battery(unsafe {
-                sys::SDL_JoystickCurrentPowerLevel(sys::SDL_GameControllerGetJoystick(handle))
-            });
+            let mut percent = -1;
+            let state = unsafe { SDL_GetGamepadPowerInfo(handle, &mut percent) };
+            result.battery = Some(battery(state, percent));
         }
         result
     }
@@ -441,7 +428,7 @@ impl Drop for Pads {
             ml_pad_feedback_reset()
         };
         self.controllers.clear();
-        unsafe { sys::SDL_QuitSubSystem(sys::SDL_INIT_GAMECONTROLLER) };
+        unsafe { SDL_QuitSubSystem(SDL_INIT_GAMEPAD) };
     }
 }
 
@@ -450,18 +437,16 @@ mod tests {
     use super::*;
 
     struct VirtualPad {
-        id: sys::SDL_JoystickID,
-        handle: *mut sys::SDL_Joystick,
+        id: SDL_JoystickID,
+        handle: *mut SDL_Joystick,
     }
 
     impl VirtualPad {
         fn attach(dualsense: bool) -> Self {
-            // SDL requires the descriptor to be zeroed before setting fields.
-            let mut desc: sys::SDL_VirtualJoystickDesc = unsafe { std::mem::zeroed() };
-            desc.version = sys::SDL_VIRTUAL_JOYSTICK_DESC_VERSION as u16;
-            desc.type_ = sys::SDL_JoystickType::SDL_JOYSTICK_TYPE_GAMECONTROLLER as u16;
-            desc.naxes = Axis::SDL_CONTROLLER_AXIS_MAX as u16;
-            desc.nbuttons = Button::SDL_CONTROLLER_BUTTON_MAX as u16;
+            let mut desc = SDL_VirtualJoystickDesc::new();
+            desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
+            desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
+            desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
             desc.name = if dualsense {
                 c"Fixture DualSense"
             } else {
@@ -473,41 +458,28 @@ mod tests {
                 desc.product_id = 0x0ce6;
             }
             let _lock = JoystickLock::acquire();
-            let index = unsafe { sys::SDL_JoystickAttachVirtualEx(&desc) };
-            assert!(index >= 0);
-            let handle = unsafe { sys::SDL_JoystickOpen(index) };
+            let id = unsafe { SDL_AttachVirtualJoystick(&desc) };
+            assert!(id.0 != 0);
+            let handle = unsafe { SDL_OpenJoystick(id) };
             assert!(!handle.is_null());
-            Self {
-                id: unsafe { sys::SDL_JoystickInstanceID(handle) },
-                handle,
-            }
+            Self { id, handle }
         }
 
-        fn press(&self, button: Button) {
-            assert_eq!(
-                unsafe { sys::SDL_JoystickSetVirtualButton(self.handle, button as i32, 1) },
-                0
-            );
+        fn press(&self, button: SDL_GamepadButton) {
+            assert!(unsafe { SDL_SetJoystickVirtualButton(self.handle, button.0, true) });
         }
 
-        fn axis(&self, axis: Axis, value: i16) {
-            assert_eq!(
-                unsafe { sys::SDL_JoystickSetVirtualAxis(self.handle, axis as i32, value) },
-                0
-            );
+        fn axis(&self, axis: SDL_GamepadAxis, value: i16) {
+            assert!(unsafe { SDL_SetJoystickVirtualAxis(self.handle, axis.0, value) });
         }
     }
 
     impl Drop for VirtualPad {
         fn drop(&mut self) {
             let _lock = JoystickLock::acquire();
-            let index = (0..unsafe { sys::SDL_NumJoysticks() })
-                .find(|&i| unsafe { sys::SDL_JoystickGetDeviceInstanceID(i) } == self.id);
             unsafe {
-                sys::SDL_JoystickClose(self.handle);
-                if let Some(index) = index {
-                    sys::SDL_JoystickDetachVirtual(index);
-                }
+                SDL_CloseJoystick(self.handle);
+                SDL_DetachVirtualJoystick(self.id);
             }
         }
     }
@@ -515,85 +487,87 @@ mod tests {
     #[cfg(sdl_controllers)]
     #[test]
     fn battery_states_match_m6() {
-        use sys::SDL_JoystickPowerLevel::*;
-        assert_eq!(battery(SDL_JOYSTICK_POWER_UNKNOWN), Some((0, 255)));
-        assert_eq!(battery(SDL_JOYSTICK_POWER_WIRED), Some((3, 255)));
-        assert_eq!(battery(SDL_JOYSTICK_POWER_EMPTY), Some((2, 5)));
-        assert_eq!(battery(SDL_JOYSTICK_POWER_LOW), Some((2, 20)));
-        assert_eq!(battery(SDL_JOYSTICK_POWER_MEDIUM), Some((2, 50)));
-        assert_eq!(battery(SDL_JOYSTICK_POWER_FULL), Some((2, 90)));
+        assert_eq!(battery(SDL_POWERSTATE_UNKNOWN, -1), (0, 255));
+        assert_eq!(battery(SDL_POWERSTATE_ERROR, -1), (0, 255));
+        assert_eq!(battery(SDL_POWERSTATE_ON_BATTERY, -1), (0, 255));
+        for wired in [
+            SDL_POWERSTATE_NO_BATTERY,
+            SDL_POWERSTATE_CHARGING,
+            SDL_POWERSTATE_CHARGED,
+        ] {
+            assert_eq!(battery(wired, 40), (3, 255));
+        }
+        for (percent, level) in [
+            (0, 5),
+            (5, 5),
+            (6, 20),
+            (20, 20),
+            (21, 50),
+            (70, 50),
+            (71, 90),
+            (100, 90),
+        ] {
+            assert_eq!(battery(SDL_POWERSTATE_ON_BATTERY, percent), (2, level));
+        }
     }
 
     #[test]
     fn identifies_supported_families_and_does_not_guess_unknown_pads() {
-        use sys::SDL_GameControllerType::*;
         let cases = [
-            (SDL_CONTROLLER_TYPE_XBOX360, Family::Xbox, "SDL Xbox"),
-            (SDL_CONTROLLER_TYPE_XBOXONE, Family::Xbox, "SDL Xbox"),
+            (SDL_GAMEPAD_TYPE_XBOX360, Family::Xbox, "SDL Xbox"),
+            (SDL_GAMEPAD_TYPE_XBOXONE, Family::Xbox, "SDL Xbox"),
+            (SDL_GAMEPAD_TYPE_PS3, Family::PlayStation, "SDL DualShock 3"),
+            (SDL_GAMEPAD_TYPE_PS4, Family::PlayStation, "SDL DualShock 4"),
+            (SDL_GAMEPAD_TYPE_PS5, Family::PlayStation, DUALSENSE),
             (
-                SDL_CONTROLLER_TYPE_PS3,
-                Family::PlayStation,
-                "SDL DualShock 3",
-            ),
-            (
-                SDL_CONTROLLER_TYPE_PS4,
-                Family::PlayStation,
-                "SDL DualShock 4",
-            ),
-            (SDL_CONTROLLER_TYPE_PS5, Family::PlayStation, DUALSENSE),
-            (
-                SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO,
+                SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO,
                 Family::Nintendo,
                 "SDL Switch Pro",
             ),
             (
-                SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT,
+                SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT,
                 Family::Nintendo,
                 "SDL Joy-Con",
             ),
             (
-                SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT,
+                SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT,
                 Family::Nintendo,
                 "SDL Joy-Con",
             ),
             (
-                SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR,
+                SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR,
                 Family::Nintendo,
                 "SDL Joy-Con",
             ),
             (
-                SDL_CONTROLLER_TYPE_UNKNOWN,
+                SDL_GAMEPAD_TYPE_UNKNOWN,
                 Family::Unknown,
                 "SDL mapped gamepad",
             ),
         ];
         for (kind, family, label) in cases {
-            assert_eq!(
-                identity(SdlModel::from_sdl2(kind as i32, 0, 0)),
-                (family, label)
-            );
+            assert_eq!(identity(SdlModel::from_sdl3(kind.0, 0, 0)), (family, label));
         }
         assert_eq!(
-            identity(SdlModel::from_sdl2(0, 0x054c, 0x0ce6)),
+            identity(SdlModel::from_sdl3(0, 0x054c, 0x0ce6)),
             (Family::PlayStation, DUALSENSE)
         );
         assert_eq!(
-            identity(SdlModel::from_sdl2(0, 0x28de, 0x1302)),
+            identity(SdlModel::from_sdl3(0, 0x28de, 0x1302)),
             (Family::Steam, "SDL Steam Controller")
         );
     }
 
     #[test]
     fn viewer_maps_extended_controls_and_reserves_guide() {
-        use Button::*;
         for (button, expected) in [
-            (SDL_CONTROLLER_BUTTON_GUIDE, 0),
-            (SDL_CONTROLLER_BUTTON_MISC1, 0x20_0000),
-            (SDL_CONTROLLER_BUTTON_PADDLE1, 0x01_0000),
-            (SDL_CONTROLLER_BUTTON_PADDLE2, 0x02_0000),
-            (SDL_CONTROLLER_BUTTON_PADDLE3, 0x04_0000),
-            (SDL_CONTROLLER_BUTTON_PADDLE4, 0x08_0000),
-            (SDL_CONTROLLER_BUTTON_TOUCHPAD, 0x10_0000),
+            (SDL_GAMEPAD_BUTTON_GUIDE, 0),
+            (SDL_GAMEPAD_BUTTON_MISC1, 0x20_0000),
+            (SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, 0x01_0000),
+            (SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, 0x02_0000),
+            (SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2, 0x04_0000),
+            (SDL_GAMEPAD_BUTTON_LEFT_PADDLE2, 0x08_0000),
+            (SDL_GAMEPAD_BUTTON_TOUCHPAD, 0x10_0000),
         ] {
             let sample = SdlGamepad {
                 buttons: mapped_buttons(|b| b == button),
@@ -625,7 +599,7 @@ mod tests {
     fn maps_dualsense_and_switches_player_one_on_hotplug() {
         let mut capture = Pads::open().unwrap();
         let handheld = VirtualPad::attach(false);
-        handheld.press(Button::SDL_CONTROLLER_BUTTON_B);
+        handheld.press(SDL_GAMEPAD_BUTTON_EAST);
         let (sample, label) = capture.read_matching(|id| id == handheld.id);
         assert_eq!(label, Some("SDL mapped gamepad"));
         assert_eq!(sample.primary.unwrap().buttons, 0x2000);
@@ -635,14 +609,14 @@ mod tests {
         let handheld_id = handheld.id;
         let matches = |id| id == handheld_id || id == dualsense_id;
         assert_eq!(capture.read_matching(matches).1, Some("SDL DualSense"));
-        dualsense.press(Button::SDL_CONTROLLER_BUTTON_A);
-        dualsense.press(Button::SDL_CONTROLLER_BUTTON_DPAD_UP);
-        dualsense.axis(Axis::SDL_CONTROLLER_AXIS_LEFTX, -12000);
-        dualsense.axis(Axis::SDL_CONTROLLER_AXIS_LEFTY, i16::MIN);
-        dualsense.axis(Axis::SDL_CONTROLLER_AXIS_RIGHTX, 23000);
-        dualsense.axis(Axis::SDL_CONTROLLER_AXIS_RIGHTY, 30000);
-        dualsense.axis(Axis::SDL_CONTROLLER_AXIS_TRIGGERLEFT, 0); // halfway on virtual raw axis
-        dualsense.axis(Axis::SDL_CONTROLLER_AXIS_TRIGGERRIGHT, i16::MAX);
+        dualsense.press(SDL_GAMEPAD_BUTTON_SOUTH);
+        dualsense.press(SDL_GAMEPAD_BUTTON_DPAD_UP);
+        dualsense.axis(SDL_GAMEPAD_AXIS_LEFTX, -12000);
+        dualsense.axis(SDL_GAMEPAD_AXIS_LEFTY, i16::MIN);
+        dualsense.axis(SDL_GAMEPAD_AXIS_RIGHTX, 23000);
+        dualsense.axis(SDL_GAMEPAD_AXIS_RIGHTY, 30000);
+        dualsense.axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0); // halfway on virtual raw axis
+        dualsense.axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, i16::MAX);
         let (sample, label) = capture.read_matching(matches);
         assert_eq!(label, Some("SDL DualSense"));
         assert_eq!(
@@ -661,10 +635,10 @@ mod tests {
         assert!(!sample.disconnect);
 
         for button in [
-            Button::SDL_CONTROLLER_BUTTON_START,
-            Button::SDL_CONTROLLER_BUTTON_BACK,
-            Button::SDL_CONTROLLER_BUTTON_LEFTSHOULDER,
-            Button::SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,
+            SDL_GAMEPAD_BUTTON_START,
+            SDL_GAMEPAD_BUTTON_BACK,
+            SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+            SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
         ] {
             handheld.press(button);
         }
@@ -675,12 +649,12 @@ mod tests {
         assert_eq!(sample.primary.unwrap().buttons, 0x2330);
         assert_eq!(sample.family, Family::Unknown);
         drop(handheld);
-        // No attached handles remain, even after SDL reindexes the devices.
+        // No attached handles remain, even after SDL updates its device list.
         assert!(capture.read_matching(matches).0.primary.is_none());
 
         let reconnected = VirtualPad::attach(true);
         assert_ne!(reconnected.id, dualsense_id);
-        reconnected.press(Button::SDL_CONTROLLER_BUTTON_Y);
+        reconnected.press(SDL_GAMEPAD_BUTTON_NORTH);
         let (sample, label) = capture.read_matching(|id| id == reconnected.id);
         assert_eq!(label, Some("SDL DualSense"));
         assert_eq!(sample.primary.unwrap().buttons, 0x8000);

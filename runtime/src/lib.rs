@@ -33,6 +33,8 @@ mod input;
 mod local_audio;
 mod rgb_oracle;
 #[allow(unsafe_code)]
+mod sdl_audio;
+#[allow(unsafe_code)]
 mod session;
 mod storage;
 #[allow(unsafe_code)]

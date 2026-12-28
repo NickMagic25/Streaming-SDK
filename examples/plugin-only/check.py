@@ -76,7 +76,7 @@ def draw_flags(mode, env, module):
     if WIN:
         return [], sources + [HERE / "draw_win.c"], ["-ld3d11", "-ld3dcompiler"]
 
-    targets = ["sdl2"] if MAC else ["sdl2", "glesv2" if mode == "gles" else "gl"]
+    targets = ["sdl3"] if MAC else ["sdl3", "glesv2" if mode == "gles" else "gl"]
 
     def pkg(option):
         return shlex.split(sp.check_output(["pkg-config", option, *targets], text=True))

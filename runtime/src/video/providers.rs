@@ -232,11 +232,11 @@ pub(super) fn with_renderer<T>(
     });
     #[cfg(windows)]
     dxgi::prepare_window();
-    let sdl = sdl2::init()?;
+    let sdl = open_sdl()?;
     let video = sdl.video()?;
     require_display(fixture, video.current_video_driver())?;
     let mut builder = video.window(crate::application().name, mode.width, mode.height);
-    builder.allow_highdpi().position_centered();
+    builder.high_pixel_density().position_centered();
     if config.hide_until_connected {
         builder.hidden();
     }
@@ -253,11 +253,14 @@ pub(super) fn with_renderer<T>(
     };
     match window_mode {
         mode::WindowMode::Windowed => builder.resizable(),
-        mode::WindowMode::Borderless => builder.fullscreen_desktop(),
-        mode::WindowMode::Fullscreen => builder.fullscreen(),
+        mode::WindowMode::Borderless => builder.fullscreen(),
+        mode::WindowMode::Fullscreen => &mut builder,
     };
     // The host retains the window and event pump through renderer close.
-    let window = builder.build()?;
+    let mut window = builder.build()?;
+    if window_mode == mode::WindowMode::Fullscreen {
+        enter_exclusive(&mut window, mode)?;
+    }
     let mut events = sdl.event_pump()?;
     let mut decoder = Decoder::selected(decoder, preference, mode, config.decoder)?;
     let renderer = PackageRenderer {

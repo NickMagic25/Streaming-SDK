@@ -5,7 +5,7 @@
 #elif defined(__APPLE__)
 #include <VideoToolbox/VideoToolbox.h>
 #elif defined(__ANDROID__)
-#include <SDL_system.h>
+#include <SDL3/SDL_system.h>
 #include <jni.h>
 #include <libavcodec/jni.h>
 #include <libavutil/opt.h>
@@ -121,7 +121,7 @@ static const AVCodec *mediacodec_decoder(int fmt) {
   // SDLActivity owns the process VM. Standalone native binaries can still
   // use the software decoders when a JVM or MediaCodec is unavailable.
   if (!av_jni_get_java_vm(NULL)) {
-    JNIEnv *env = SDL_AndroidGetJNIEnv();
+    JNIEnv *env = SDL_GetAndroidJNIEnv();
     JavaVM *vm = NULL;
     if (!env || (*env)->GetJavaVM(env, &vm) != JNI_OK || !vm ||
         av_jni_set_java_vm(vm, NULL) < 0)

@@ -41,8 +41,9 @@ M7_MEDIA_EXPORT const M7MediaV1 *m7_get_media_v1(void) {
     return &table.base;
 }
 #else
-#include <SDL.h>
+#include <SDL3/SDL.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "../draw_gl_api.h"
 #include "../draw_gl.h"
 
@@ -98,18 +99,18 @@ int main(int argc, char **argv) {
     m7_draw_close(draw);
     m7_plugins_destroy(manager);
 
-    assert(SDL_Init(SDL_INIT_VIDEO) == 0);
+    assert(SDL_Init(SDL_INIT_VIDEO));
 #if M7_GL_ES
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 #endif
-    SDL_Window *window = SDL_CreateWindow("draw", 0, 0, W, H, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+    SDL_Window *window = SDL_CreateWindow("draw", W, H, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
     assert(window);
-    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+    SDL_Renderer *renderer = SDL_CreateRenderer(window, NULL);
     assert(renderer);
     SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-    assert(!SDL_RenderClear(renderer));
+    assert(SDL_RenderClear(renderer));
     manager = m7_plugins_create("draw-test", "1.0.0", argv[1], argv[3]);
     assert(manager);
     assert(!m7_draw_open(manager, &info, NULL));
@@ -122,14 +123,14 @@ int main(int argc, char **argv) {
     for (int i = 1; i <= 4; ++i) {
         if (i == 4) m7_draw_reset(draw);
         meta.tags[0] = i == 2 ? 0 : i;
-        assert(!SDL_RenderClear(renderer));
+        assert(SDL_RenderClear(renderer));
         assert(!m7_draw_sdl(draw, &meta, i, 1000 * i, 0));
     }
     assert(m7_draw_count(draw) == 3 && !m7_draw_redraw(draw, 5000));
     pixel(10, 22, 255, 255, 255); // failed wrapper leaves original intact
     pixel(112, 22, 0, 192, 0);   // source and layer still run
     for (int i = 5; i <= 6; ++i) {
-        assert(!SDL_RenderClear(renderer));
+        assert(SDL_RenderClear(renderer));
         meta.tags[0] = i;
         assert(!m7_draw_sdl(draw, &meta, i, 1000 * i, 0));
         M7ViewportV1 v = m7_draw_viewport(draw);

@@ -583,7 +583,7 @@ def stereo_tones(samples, seconds, expected):
 
 def audio_disk_check():
     path = WORK / "stereo.raw"
-    env = dict(os.environ, SDL_AUDIODRIVER="disk", SDL_DISKAUDIOFILE=str(path))
+    env = dict(os.environ, SDL_AUDIODRIVER="disk", SDL_AUDIO_DISK_OUTPUT_FILE=str(path))
     playback = subprocess.run([CLIENT, "audio-fixture"], env=env, text=True, timeout=10,
                               check=True, capture_output=True)
     check("2 concealed" in playback.stdout and "800 submitted" in playback.stdout,

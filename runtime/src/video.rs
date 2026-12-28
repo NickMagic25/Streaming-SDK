@@ -45,11 +45,11 @@ pub(crate) const CORE_MODULES: &[crate::plugins::Descriptor] = &[
 ];
 use crate::{control::Result, rgb_oracle::Oracle};
 use layers::{Grayscale, PostProcess, Renderer, SdlRenderer};
-use sdl2::{
+use sdl3::{
     event::{Event, WindowEvent},
     keyboard::{Keycode, Mod},
-    pixels::{Color, PixelFormatEnum},
-    render::{Canvas, Texture},
+    pixels::Color,
+    render::{Canvas, Texture, create_renderer},
     video::Window,
 };
 #[cfg(sdl_presenter)]
@@ -1228,11 +1228,11 @@ pub fn with_output<T>(
         return Err("DXGI requires Windows".into());
         #[cfg(windows)]
         {
-            // sdl2-compat defaults Windows to DPI-unaware. On a scaled display,
-            // DWM then rescales the whole viewer instead of showing the swapchain
-            // at physical pixels. Must precede SDL video initialization.
+            // A DPI-unaware process has its whole viewer rescaled by DWM on a
+            // scaled display, instead of showing the swapchain at physical
+            // pixels. Must precede SDL video initialization.
             dxgi::prepare_window();
-            let sdl = sdl2::init()?;
+            let sdl = open_sdl()?;
             let video = sdl.video()?;
             let presentation = presentation.unwrap_or_default();
             let pacing = providers
@@ -1268,16 +1268,19 @@ pub fn with_output<T>(
                 mode.width,
                 mode.height,
             );
-            builder.allow_highdpi();
+            builder.high_pixel_density();
             if config.hide_until_connected {
                 builder.hidden();
             }
             match window_mode {
                 WindowMode::Windowed => builder.resizable(),
-                WindowMode::Borderless => builder.fullscreen_desktop(),
-                WindowMode::Fullscreen => builder.fullscreen(),
+                WindowMode::Borderless => builder.fullscreen(),
+                WindowMode::Fullscreen => &mut builder,
             };
-            let window = builder.position_centered().build()?;
+            let mut window = builder.position_centered().build()?;
+            if window_mode == WindowMode::Fullscreen {
+                enter_exclusive(&mut window, mode)?;
+            }
             let renderer = dxgi::Dxgi::open(
                 &window,
                 preference.profile(),
@@ -1319,7 +1322,7 @@ pub fn with_output<T>(
         providers.sources,
     )?;
     let driver = output.driver;
-    let renderer = output.canvas.info().name;
+    let renderer = output.canvas.renderer_name.clone();
     output.playback(|playback| {
         println!("SDL window initialized ({driver}, {renderer} renderer)");
         run(playback)
@@ -1344,11 +1347,44 @@ fn require_display(fixture: bool, driver: &str) -> Result<()> {
     }
 }
 
-fn prepare_opengl(_video: &sdl2::VideoSubsystem, builder: &mut sdl2::video::WindowBuilder) {
+/// Every viewer window starts here.
+fn open_sdl() -> Result<sdl3::Sdl> {
+    // SDL 3 tries Wayland first. Keep X11 first unless the user says otherwise.
+    #[cfg(target_os = "linux")]
+    sdl3::hint::set_with_priority(
+        "SDL_VIDEO_DRIVER",
+        "x11,wayland",
+        &sdl3::hint::Hint::Default,
+    );
+    Ok(sdl3::init()?)
+}
+
+/// SDL 3 only enters an exclusive mode that the window was given first.
+/// Without a matching one the window covers the desktop.
+fn enter_exclusive(window: &mut Window, mode: Mode) -> Result<()> {
+    let display = window.get_display()?;
+    let mut wanted = display.get_current_display_mode()?;
+    (wanted.w, wanted.h) = (mode.width as i32, mode.height as i32);
+    wanted.refresh_rate = 0.; // the desktop's
+    window.set_display_mode(display.get_closest_display_mode(&wanted, true).ok())?;
+    window.set_fullscreen(true)?;
+    window.sync();
+    Ok(())
+}
+
+/// Current refresh rate in whole hertz, 0 if unknown.
+fn display_hz(window: &Window) -> i32 {
+    window
+        .get_display()
+        .and_then(|display| display.get_current_display_mode())
+        .map_or(0, |mode| mode.refresh_rate.round() as i32)
+}
+
+fn prepare_opengl(_video: &sdl3::VideoSubsystem, builder: &mut sdl3::video::WindowBuilder) {
     #[cfg(target_os = "android")]
     {
         let attrs = _video.gl_attr();
-        attrs.set_context_profile(sdl2::video::GLProfile::GLES);
+        attrs.set_context_profile(sdl3::video::GLProfile::GLES);
         attrs.set_context_version(3, 0);
     }
     builder.opengl();
@@ -1363,10 +1399,10 @@ struct Output {
     #[cfg(sdl_presenter)]
     drawing: Option<drawing::GlDrawing>,
     canvas: Canvas<Window>,
-    events: sdl2::EventPump,
+    events: sdl3::EventPump,
     decoder: Decoder,
     driver: &'static str,
-    _sdl: sdl2::Sdl,
+    _sdl: sdl3::Sdl,
 }
 
 impl Output {
@@ -1386,7 +1422,7 @@ impl Output {
         #[cfg(sdl_presenter)] sources: Factories<crate::plugins::native::VideoSource>,
     ) -> Result<Self> {
         let decoder = Decoder::selected(factory, preference, mode, policy)?;
-        let sdl = sdl2::init()?;
+        let sdl = open_sdl()?;
         let video = sdl.video()?;
         let driver = video.current_video_driver();
         require_display(fixture, driver)?;
@@ -1417,38 +1453,30 @@ impl Output {
             );
             builder.position_centered();
             if driver == "cocoa" {
-                builder.allow_highdpi();
+                builder.high_pixel_density();
             }
             if driver != "android" {
                 builder.resizable();
             }
             // Keep the display refresh rate even if the stream resolution differs.
             if driver == "android" || window_mode != WindowMode::Windowed {
-                builder.fullscreen_desktop();
+                builder.fullscreen();
             }
             if gl {
                 prepare_opengl(&video, &mut builder);
                 let name = if cfg!(target_os = "android") {
-                    "opengles2"
+                    c"opengles2"
                 } else {
-                    "opengl"
+                    c"opengl"
                 };
-                let index = sdl2::render::drivers()
-                    .position(|d| d.name == name)
-                    .ok_or_else(|| format!("The SDL {name} driver is unavailable"))?;
-                Ok(builder
-                    .build()?
-                    .into_canvas()
-                    .index(index as u32)
-                    .accelerated()
-                    .build()?)
+                Ok(create_renderer(builder.build()?, Some(name))?)
             } else if matches!(driver, "cocoa" | "android") {
                 // SDL chooses the native accelerated renderer (Metal or GLES)
                 // where possible and can fall back to software.
-                Ok(builder.build()?.into_canvas().build()?)
+                Ok(create_renderer(builder.build()?, None)?)
             } else {
                 let software =
-                    || -> Result<_> { Ok(builder.build()?.into_canvas().software().build()?) };
+                    || -> Result<_> { Ok(create_renderer(builder.build()?, Some(c"software"))?) };
                 // SDL may still create a GL-backed window surface for a
                 // software canvas. On X servers without GLX this can crash
                 // inside SDL. Scope the fallback hint to canvas creation.
@@ -1457,10 +1485,12 @@ impl Output {
                     const HINT: &str = "SDL_FRAMEBUFFER_ACCELERATION";
                     if video.gl_load_library_default().is_ok() {
                         video.gl_unload_library();
-                    } else if sdl2::hint::get(HINT).is_none() && sdl2::hint::set(HINT, "0") {
+                    } else if sdl3::hint::get(HINT).is_none() && sdl3::hint::set(HINT, "0") {
                         let result = software();
                         unsafe {
-                            sdl2::sys::SDL_ResetHint(c"SDL_FRAMEBUFFER_ACCELERATION".as_ptr());
+                            sdl3::sys::hints::SDL_ResetHint(
+                                c"SDL_FRAMEBUFFER_ACCELERATION".as_ptr(),
+                            );
                         }
                         return result;
                     }
@@ -1487,14 +1517,8 @@ impl Output {
             }
             other => other?,
         };
-        if let Some(refresh) = canvas
-            .window()
-            .display_index()
-            .ok()
-            .and_then(|index| video.current_display_mode(index).ok())
-            .map(|m| m.refresh_rate)
-            && let Some(rate) = timing::protected_rate(refresh)
-        {
+        let refresh = display_hz(canvas.window());
+        if let Some(rate) = timing::protected_rate(refresh) {
             println!(
                 "[display] {refresh} Hz mode; Qt below-refresh recommendation {rate} fps; requested FPS headroom {}. SDL renderer: checking presentation support.",
                 timing::has_headroom(mode.fps, refresh)
@@ -1504,12 +1528,6 @@ impl Output {
         canvas.clear();
         canvas.present();
         let events = sdl.event_pump()?;
-        // SAFETY: SDL2 is initialized and this process owns its one renderer.
-        unsafe {
-            sdl2::sys::SDL_SetYUVConversionMode(
-                sdl2::sys::SDL_YUV_CONVERSION_MODE::SDL_YUV_CONVERSION_BT709,
-            )
-        };
         Ok(Self {
             #[cfg(sdl_presenter)]
             pacing,
@@ -1546,11 +1564,7 @@ impl Output {
 
     fn playback<T>(&mut self, run: impl FnOnce(&mut Playback<'_>) -> Result<T>) -> Result<T> {
         let creator = self.canvas.texture_creator();
-        let texture = creator.create_texture_streaming(
-            PixelFormatEnum::IYUV,
-            self.decoder.mode.width,
-            self.decoder.mode.height,
-        )?;
+        let texture = picture_texture(&creator, self.decoder.mode)?;
         let window = self.canvas.window().clone();
         #[cfg(sdl_presenter)]
         let (feedback, scheduled, adaptive) =
@@ -1585,11 +1599,61 @@ impl Output {
         ))
     }
 }
+/// The planes are BT.709 limited range at any size. SDL 3 would guess BT.601.
+fn picture_texture<T>(
+    creator: &sdl3::render::TextureCreator<T>,
+    mode: Mode,
+) -> Result<Texture<'_>> {
+    use sdl3::{render::ScaleMode, sys};
+    // SAFETY: the renderer outlives its creator and the new texture.
+    let mut texture = unsafe {
+        let props = sys::properties::SDL_CreateProperties();
+        for (name, value) in [
+            (
+                sys::render::SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                i64::from(sys::pixels::SDL_PIXELFORMAT_IYUV.0),
+            ),
+            (
+                sys::render::SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
+                i64::from(sys::render::SDL_TEXTUREACCESS_STREAMING.0),
+            ),
+            (
+                sys::render::SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
+                mode.width.into(),
+            ),
+            (
+                sys::render::SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
+                mode.height.into(),
+            ),
+            (
+                sys::render::SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                i64::from(sys::pixels::SDL_COLORSPACE_BT709_LIMITED.0),
+            ),
+        ] {
+            sys::properties::SDL_SetNumberProperty(props, name, value);
+        }
+        let raw = sys::render::SDL_CreateTextureWithProperties(creator.raw(), props);
+        sys::properties::SDL_DestroyProperties(props);
+        if raw.is_null() {
+            return Err(sdl3::get_error().into());
+        }
+        creator.raw_create_texture(raw)
+    };
+    // SDL 3 filters by default and no longer reads this SDL 2 variable.
+    let smooth = std::env::var("SDL_RENDER_SCALE_QUALITY")
+        .is_ok_and(|v| ["1", "2", "linear", "best"].contains(&v.to_ascii_lowercase().as_str()));
+    texture.set_scale_mode(if smooth {
+        ScaleMode::Linear
+    } else {
+        ScaleMode::Nearest
+    });
+    Ok(texture)
+}
 impl<'a> Playback<'a> {
     fn new(
         window: Window,
         renderer: Box<dyn Renderer + 'a>,
-        events: &'a mut sdl2::EventPump,
+        events: &'a mut sdl3::EventPump,
         decoder: &'a mut Decoder,
     ) -> Self {
         let frame = decoder.frame();
@@ -1667,7 +1731,7 @@ pub struct Playback<'a> {
     pub focused: bool,
     renderer: Box<dyn Renderer + 'a>,
     post: Vec<Box<dyn PostProcess>>,
-    events: &'a mut sdl2::EventPump,
+    events: &'a mut sdl3::EventPump,
     decoder: &'a mut Decoder,
     // The handoff gate can hold one original while the decoder uses another.
     frames: Vec<Frame>,
@@ -1849,7 +1913,7 @@ impl Playback<'_> {
                     | Event::AppDidEnterForeground { .. }
                     | Event::Window {
                         win_event: WindowEvent::Resized(..)
-                            | WindowEvent::SizeChanged(..)
+                            | WindowEvent::PixelSizeChanged(..)
                             | WindowEvent::Hidden
                             | WindowEvent::Minimized
                             | WindowEvent::Restored,
@@ -1911,7 +1975,7 @@ impl Playback<'_> {
                 event,
                 Event::Quit { .. }
                     | Event::Window {
-                        win_event: WindowEvent::Close,
+                        win_event: WindowEvent::CloseRequested,
                         ..
                     }
                     | Event::KeyDown {
@@ -3046,7 +3110,7 @@ mod tests {
             );
             return Ok(());
         }
-        let sdl = sdl2::init()?;
+        let sdl = sdl3::init()?;
         let video = sdl.video()?;
         let window = video.window("handoff test", 64, 64).hidden().build()?;
         let mut events = sdl.event_pump()?;

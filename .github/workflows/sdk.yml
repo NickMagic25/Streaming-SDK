@@ -71,7 +71,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libopus0 libavcodec-dev libswscale-dev libva-dev libegl-dev libgles-dev libgbm-dev libdrm-dev libsdl2-dev libgl-dev
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libopus0 libavcodec-dev libswscale-dev libva-dev libegl-dev libgles-dev libgbm-dev libdrm-dev libgl-dev
+      - uses: ./.github/actions/sdl3
       - run: cargo test --workspace --all-features --locked
       - run: cargo build --locked -p streaming-input --features updates --example input-map
       - run: python3 -B test-input.py target/debug/examples/input-map
@@ -93,15 +94,16 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y libavcodec-dev libavformat-dev libswscale-dev libavutil-dev libssl-dev \
-            libsdl2-dev libgl-dev libopus-dev libfreetype-dev libasound2-dev libwayland-dev \
+            libgl-dev libopus-dev libfreetype-dev libasound2-dev libwayland-dev \
             ffmpeg openssl libgles-dev libvulkan-dev libgl1-mesa-dri mesa-vulkan-drivers qt6-base-dev glslang-tools glslc xvfb xauth patchelf
+      - uses: ./.github/actions/sdl3
       - name: Test plugin management without the player
         run: |
           cargo test --workspace --locked --manifest-path plugins/Cargo.toml
           cargo build --workspace --locked --manifest-path plugins/Cargo.toml
           cargo tree --locked --manifest-path plugins/Cargo.toml -p streaming-plugins -p streaming-plugins-c -e normal --prefix none \
             | cut -d' ' -f1 > "$RUNNER_TEMP/plugin-deps"
-          if grep -Ex '(streaming-(client|input|decode|redirection)|stream-compat|tsuki-sdk|sdl2(-sys)?|ffmpeg.*|cpal)' "$RUNNER_TEMP/plugin-deps"; then
+          if grep -Ex '(streaming-(client|input|decode|redirection)|stream-compat|tsuki-sdk|sdl3(-sys)?|ffmpeg.*|cpal)' "$RUNNER_TEMP/plugin-deps"; then
             echo 'The standalone plugin manager pulled in player dependencies'
             exit 1
           fi
@@ -109,7 +111,7 @@ jobs:
           # Neither the player nor the playback backends belong in the companion.
           cargo tree --locked --manifest-path plugins/Cargo.toml -p streaming-plugin-manager -e normal --prefix none \
             | cut -d' ' -f1 > "$RUNNER_TEMP/companion-deps"
-          if grep -Ex '(streaming-(client|input|decode|redirection)|sdl2(-sys)?|ffmpeg.*|cpal)' "$RUNNER_TEMP/companion-deps"; then
+          if grep -Ex '(streaming-(client|input|decode|redirection)|sdl3(-sys)?|ffmpeg.*|cpal)' "$RUNNER_TEMP/companion-deps"; then
             echo 'The desktop companion pulled in playback dependencies'
             exit 1
           fi
@@ -195,7 +197,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: brew install pkgconf cmake openssl@3 sdl2 ffmpeg opus freetype
+      - run: brew install pkgconf cmake openssl@3 sdl3 ffmpeg opus freetype
       - name: Build and test the host and player
         run: |
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"
@@ -236,7 +238,7 @@ jobs:
           install: >-
             mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-sdl3
             mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-python
       - name: Test the host, standalone backend and replaceable media providers

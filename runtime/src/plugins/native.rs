@@ -235,7 +235,7 @@ impl Factory<VideoRenderer> {
         self,
         mode: Mode,
         profile: Profile,
-        window: &sdl2::video::Window,
+        window: &sdl3::video::Window,
         presentation: Presentation,
     ) -> Result<Instance<VideoRenderer>> {
         let mut info = video_open(mode, profile);

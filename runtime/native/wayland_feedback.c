@@ -13,8 +13,7 @@ typedef uint64_t (*M7ReadHeader)(uint32_t sequence, uint32_t rtp, uint64_t deadl
 #ifdef MOONLIGHT_WAYLAND_FEEDBACK
 #include <errno.h>
 #include <poll.h>
-#include <SDL.h>
-#include <SDL_syswm.h>
+#include <SDL3/SDL.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wayland-client.h>
@@ -841,13 +840,16 @@ static struct tracker *open_tracker(SDL_Window *window, struct wl_display *displ
 
 struct tracker *ml_feedback_open(void *window, int reset_on_suspend)
 {
-    SDL_SysWMinfo info = {0};
-    SDL_VERSION(&info.version);
-    if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_WAYLAND ||
-        !info.info.wl.display || !info.info.wl.surface) {
+    // Both stay unset on every other video driver.
+    SDL_PropertiesID properties = SDL_GetWindowProperties(window);
+    struct wl_display *display =
+        SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, NULL);
+    struct wl_surface *surface =
+        SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, NULL);
+    if (!display || !surface) {
         return NULL;
     }
-    struct tracker *t = open_tracker(window, info.info.wl.display, info.info.wl.surface);
+    struct tracker *t = open_tracker(window, display, surface);
     if (t) t->reset_on_suspend = reset_on_suspend;
     return t;
 }

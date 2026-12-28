@@ -686,10 +686,10 @@ fn offscreen_compositor() {
     }
     use std::ffi::{c_char, c_void};
     unsafe extern "C" {
-        fn SDL_Init(flags: u32) -> i32;
-        fn SDL_GL_SetAttribute(attr: i32, value: i32) -> i32;
-        fn SDL_SetRenderDrawColor(renderer: *mut c_void, r: u8, g: u8, b: u8, a: u8) -> i32;
-        fn SDL_RenderFillRect(renderer: *mut c_void, rect: *const i32) -> i32;
+        fn SDL_Init(flags: u32) -> bool;
+        fn SDL_GL_SetAttribute(attr: i32, value: i32) -> bool;
+        fn SDL_SetRenderDrawColor(renderer: *mut c_void, r: u8, g: u8, b: u8, a: u8) -> bool;
+        fn SDL_RenderFillRect(renderer: *mut c_void, rect: *const f32) -> bool;
         fn glReadPixels(
             x: i32,
             y: i32,
@@ -701,14 +701,12 @@ fn offscreen_compositor() {
         );
         fn SDL_CreateWindow(
             title: *const c_char,
-            x: i32,
-            y: i32,
             w: i32,
             h: i32,
-            flags: u32,
+            flags: u64,
         ) -> *mut c_void;
-        fn SDL_CreateRenderer(window: *mut c_void, index: i32, flags: u32) -> *mut c_void;
-        fn SDL_RenderClear(renderer: *mut c_void) -> i32;
+        fn SDL_CreateRenderer(window: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn SDL_RenderClear(renderer: *mut c_void) -> bool;
         fn SDL_DestroyRenderer(renderer: *mut c_void);
         fn SDL_DestroyWindow(window: *mut c_void);
         fn SDL_Quit();
@@ -729,21 +727,21 @@ fn offscreen_compositor() {
     let mut n = endpoint(root, data.path(), true);
     // SAFETY: isolated SDL video context, current on this thread until draw.close.
     unsafe {
-        assert_eq!(SDL_Init(0x20), 0);
+        assert!(SDL_Init(0x20));
         if gles {
             // SDL_GL_CONTEXT_PROFILE_ES, version 3.0.
-            assert_eq!(SDL_GL_SetAttribute(21, 4), 0);
-            assert_eq!(SDL_GL_SetAttribute(17, 3), 0);
-            assert_eq!(SDL_GL_SetAttribute(18, 0), 0);
+            assert!(SDL_GL_SetAttribute(20, 4));
+            assert!(SDL_GL_SetAttribute(17, 3));
+            assert!(SDL_GL_SetAttribute(18, 0));
         }
-        let window = SDL_CreateWindow(c"draw".as_ptr(), 0, 0, 128, 64, 0x02 | 0x08);
+        let window = SDL_CreateWindow(c"draw".as_ptr(), 128, 64, 0x02 | 0x08);
         assert!(!window.is_null());
-        let renderer = SDL_CreateRenderer(window, -1, 2);
+        let renderer = SDL_CreateRenderer(window, std::ptr::null());
         assert!(!renderer.is_null());
-        assert_eq!(SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255), 0);
-        assert_eq!(SDL_RenderClear(renderer), 0);
-        assert_eq!(SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255), 0);
-        assert_eq!(SDL_RenderFillRect(renderer, [32, 16, 64, 32].as_ptr()), 0);
+        assert!(SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
+        assert!(SDL_RenderClear(renderer));
+        assert!(SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255));
+        assert!(SDL_RenderFillRect(renderer, [32., 16., 64., 32.].as_ptr()));
         with_test_resource(
             "display",
             "draw.sdl.renderer",

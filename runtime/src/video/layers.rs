@@ -286,7 +286,7 @@ impl Renderer for SdlRenderer<'_> {
     }
     #[cfg(sdl_presenter)]
     fn timing_snapshot(&self) -> Option<tsuki_sdk::timing_feed::TimingSnapshot> {
-        let presenter = match self.canvas.info().name {
+        let presenter = match self.canvas.renderer_name.as_str() {
             "opengl" => "sdl-opengl",
             "opengles2" => "sdl-opengles2",
             "metal" => "sdl-metal",
@@ -374,7 +374,7 @@ impl Renderer for SdlRenderer<'_> {
             let gate = self.feedback.as_ref().filter(|_| !self.auto_feedback);
             if gate.is_some() {
                 unsafe {
-                    sdl2::sys::SDL_RenderFlush(self.canvas.raw());
+                    sdl3::sys::render::SDL_FlushRenderer(self.canvas.raw());
                 }
             }
             if let Some(sample) = &mut self.trace_sample {
@@ -483,18 +483,15 @@ impl SubmitGraph {
         };
         let original = c.draw_color();
         let result = (|| -> Result<()> {
-            use sdl2::rect::Rect;
+            use sdl3::render::FRect;
             c.set_draw_color(Color::RGB(15, 17, 24));
-            c.fill_rect(Rect::new(8, top + 8, 204, 70))?;
+            let top = top as f32;
+            c.fill_rect(FRect::new(8., top + 8., 204., 70.))?;
             c.set_draw_color(Color::RGB(89, 177, 250));
             for (i, &v) in intervals.iter().enumerate() {
                 if v > 0 {
-                    c.fill_rect(Rect::new(
-                        10 + 2 * i as i32,
-                        top + 75 - i32::from(v),
-                        2,
-                        u32::from(v),
-                    ))?;
+                    let v = f32::from(v);
+                    c.fill_rect(FRect::new(10. + 2. * i as f32, top + 75. - v, 2., v))?;
                 }
             }
             Ok(())

@@ -243,7 +243,7 @@ pub(super) struct Display {
     input: Input,
     ptr: NonNull<c_void>,
     window: Window,
-    sdl: sdl2::Sdl,
+    sdl: sdl3::Sdl,
 }
 
 impl Drop for Display {
@@ -272,7 +272,7 @@ impl Display {
         smoothing: bool,
         filters: &Filters,
     ) -> Result<Rc<Self>> {
-        let sdl = sdl2::init()?;
+        let sdl = open_sdl()?;
         let video = sdl.video()?;
         let presentation = pacing.presentation.unwrap_or_default();
         let timed = pacing.ullm
@@ -304,11 +304,11 @@ impl Display {
         );
         builder
             .vulkan()
-            .allow_highdpi()
+            .high_pixel_density()
             .position_centered()
             .resizable();
         if presentation.window != WindowMode::Windowed {
-            builder.fullscreen_desktop();
+            builder.fullscreen();
         }
         let window = builder.build()?;
         let ptr = NonNull::new(unsafe {
@@ -330,7 +330,7 @@ impl Display {
                 filters.input,
             )
         })
-        .ok_or_else(|| format!("Vulkan presentation failed: {}", sdl2::get_error()))?;
+        .ok_or_else(|| format!("Vulkan presentation failed: {}", sdl3::get_error()))?;
         Ok(Rc::new(Self {
             input: filters.input,
             ptr,
@@ -370,7 +370,7 @@ impl Display {
             crate::incident::warn(
                 "video.draw.load",
                 "Vulkan drawing unavailable",
-                sdl2::get_error(),
+                sdl3::get_error(),
                 "Continuing with the plain picture",
             );
             None
@@ -412,7 +412,7 @@ impl Display {
             if unsafe { m7_display_start_worker(self.ptr.as_ptr(), ml_frame_clock, playout.into()) }
                 != 0
             {
-                return Err(sdl2::get_error().into());
+                return Err(sdl3::get_error().into());
             }
             eprintln!(
                 "[pacing] Core VRR slots, presentation worker, replacements={replacements}, timed_fifo={playout}"
@@ -519,8 +519,10 @@ impl Display {
                 }
                 Ok(DecodeOutput::Frame)
             }
-            -2 if !unit.pyro_packets.is_empty() => Ok(DecodeOutput::Skipped(sdl2::get_error())),
-            _ => Err(format!("Vulkan decode failed: {}", sdl2::get_error()).into()),
+            -2 if !unit.pyro_packets.is_empty() => {
+                Ok(DecodeOutput::Skipped(sdl3::get_error().to_string()))
+            }
+            _ => Err(format!("Vulkan decode failed: {}", sdl3::get_error()).into()),
         }
     }
 }
@@ -832,7 +834,7 @@ impl Presenter {
             )
         } != 0
         {
-            return Err(sdl2::get_error().into());
+            return Err(sdl3::get_error().into());
         }
         self.flight = Some(Flight {
             pair,
@@ -902,7 +904,7 @@ impl Presenter {
                 return Ok(());
             }
             1 => (),
-            _ => return Err(format!("Vulkan FSR draw failed: {}", sdl2::get_error()).into()),
+            _ => return Err(format!("Vulkan FSR draw failed: {}", sdl3::get_error()).into()),
         }
         let drawn = if self.trace {
             unsafe { ml_frame_clock() }
@@ -951,7 +953,7 @@ impl Presenter {
             // Same worker and lead as the real path. A replacement must
             // retire before its original planes can be reused for decode.
             if unsafe { m7_display_enqueue(display, release, None, std::ptr::null_mut()) } != 0 {
-                return Err(sdl2::get_error().into());
+                return Err(sdl3::get_error().into());
             }
             let (mut stamp, mut deadline) = (0, 0);
             unsafe { m7_display_finish(display, &mut stamp, &mut deadline) }
@@ -974,7 +976,7 @@ impl Presenter {
                 swap.accept(window);
             }
             1 => self.suspend_feedback(),
-            _ => return Err(format!("Vulkan FSR present failed: {}", sdl2::get_error()).into()),
+            _ => return Err(format!("Vulkan FSR present failed: {}", sdl3::get_error()).into()),
         }
         Ok(())
     }
@@ -999,7 +1001,7 @@ impl Presenter {
             // SAFETY: the SDK copies planes before returning, after retiring
             // this slot's fence. No plugin-owned storage enters the GPU queue.
             if unsafe { m7_display_upload(display, frame.0.as_ptr(), frame.0.len()) } != 1 {
-                return Err(format!("Vulkan upload failed: {}", sdl2::get_error()).into());
+                return Err(format!("Vulkan upload failed: {}", sdl3::get_error()).into());
             }
         }
         let (pixels, w, h, stride, revision) = self.hud.pixels(self.feedback.as_ref());
@@ -1036,7 +1038,7 @@ impl Presenter {
             )
         }) != 0
         {
-            return Err(format!("Vulkan draw failed: {}", sdl2::get_error()).into());
+            return Err(format!("Vulkan draw failed: {}", sdl3::get_error()).into());
         }
         let drawn = if self.trace || self.hud.observing() {
             unsafe { ml_frame_clock() }
@@ -1345,7 +1347,7 @@ impl Renderer for Presenter {
                         }
                     };
                     if status < 0 {
-                        return Err(sdl2::get_error().into());
+                        return Err(sdl3::get_error().into());
                     }
                     if self.trace && status == 1 {
                         trace_line!(
@@ -1379,7 +1381,7 @@ impl Renderer for Presenter {
                     }
                 };
                 if status < 0 {
-                    return Err(sdl2::get_error().into());
+                    return Err(sdl3::get_error().into());
                 }
                 if self.trace && status == 1 {
                     trace_line!(
@@ -1417,7 +1419,7 @@ impl Renderer for Presenter {
                         }
                     };
                     if status < 0 {
-                        return Err(sdl2::get_error().into());
+                        return Err(sdl3::get_error().into());
                     }
                     let swap = self.swap.as_mut().unwrap();
                     match plan {
@@ -1466,7 +1468,7 @@ impl Renderer for Presenter {
         }) {
             0 => return Ok(()),
             1 => (),
-            _ => return Err(format!("Vulkan prediction failed: {}", sdl2::get_error()).into()),
+            _ => return Err(format!("Vulkan prediction failed: {}", sdl3::get_error()).into()),
         }
         // A successful acquire must be presented. The feedback gate uses
         // a reserved ID that cannot collide with an ordinary source sample.
@@ -1476,7 +1478,7 @@ impl Renderer for Presenter {
             0 => self.cooldown = 6,
             1 => self.suspend_feedback(),
             _ => {
-                return Err(format!("Vulkan predict present failed: {}", sdl2::get_error()).into());
+                return Err(format!("Vulkan predict present failed: {}", sdl3::get_error()).into());
             }
         }
         Ok(())
@@ -1729,7 +1731,7 @@ impl Renderer for Presenter {
                 };
                 return Ok(Submission::Skipped);
             }
-            _ => return Err(format!("Vulkan present failed: {}", sdl2::get_error()).into()),
+            _ => return Err(format!("Vulkan present failed: {}", sdl3::get_error()).into()),
         }
         let ready = if let Some(swap) = &mut self.swap {
             if self.predictive {
@@ -1849,9 +1851,9 @@ mod tests {
                 Input::Decoder,
             )
         };
-        assert!(!display.is_null(), "{}", sdl2::get_error());
+        assert!(!display.is_null(), "{}", sdl3::get_error());
         let device =
-            NonNull::new(unsafe { m7_display_draw_device(display) }).ok_or_else(sdl2::get_error)?;
+            NonNull::new(unsafe { m7_display_draw_device(display) }).ok_or_else(sdl3::get_error)?;
         let mut drawing = Some(Drawing::open_backend(
             Factories::load(Slot::VideoDraw, Slot::VideoDraw.arranged(root, &[])?)?,
             Factories::load(Slot::VideoSource, Slot::VideoSource.arranged(root, &[])?)?,
@@ -1888,7 +1890,7 @@ mod tests {
                 }),
                 0,
                 "{}",
-                sdl2::get_error()
+                sdl3::get_error()
             );
             let d = drawing.as_ref().unwrap();
             assert_eq!(
@@ -2132,7 +2134,7 @@ mod tests {
             assert!(player.frames[0].0.is_empty());
             // Match the normal relative-input session without grabbing any
             // devices or sending input to a host.
-            player.window.subsystem().sdl().mouse().show_cursor(false);
+            crate::desktop::show_cursor(false);
             let overlays = std::env::var_os("SOOKI_TEST_NO_HUD").is_none();
             if overlays {
                 player.start_overlay();

@@ -117,7 +117,7 @@ The methods below return the peer's bytes. All views expire on callback return. 
 
 ## Complete compositor
 
-Build with the `compositor` feature to run the same [C draw stage](../modules/client/plugin_draw.c) used by application presenters. Windows uses D3D11 and D3DCompiler. Other platforms require SDL2 and OpenGL development files. Linux defaults to desktop GL. Set `STREAMING_DRAW_GL=gl21` or `STREAMING_DRAW_GL=gles` at build time for another plugin profile. Match the profile across the stage, renderer and providers.
+Build with the `compositor` feature to run the same [C draw stage](../modules/client/plugin_draw.c) used by application presenters. Windows uses D3D11 and D3DCompiler. Other platforms require SDL 3 and OpenGL development files. Linux defaults to desktop GL. Set `STREAMING_DRAW_GL=gl21` or `STREAMING_DRAW_GL=gles` at build time for another plugin profile. Match the profile across the stage, renderer and providers.
 
 For example, open the compositor on the render thread with `draw.open` and this object.
 
