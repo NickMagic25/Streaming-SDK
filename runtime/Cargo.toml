@@ -45,6 +45,13 @@ pkg-config = "0.3.34"
 windows = { version = "0.62.2", features = ["Win32_Graphics_CompositionSwapchain", "Win32_Graphics_DirectComposition", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_LibraryLoader"] }
 
+# Opens windows on the main thread and exits 77 when skipped, so it only runs
+# when named: cargo test --release --test sdl_zerocopy -- all
+[[test]]
+name = "sdl_zerocopy"
+harness = false
+test = false
+
 [workspace]
 members = ["streaming"]
 resolver = "3"

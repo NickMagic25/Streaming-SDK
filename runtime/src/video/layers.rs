@@ -143,6 +143,16 @@ pub(super) trait Renderer {
     fn native_stats(&mut self, _: bool) -> bool {
         false
     }
+    // Takes decoded surfaces instead of the planes in Frame.
+    #[cfg(sdl_surface)]
+    fn direct(&self) -> Option<&surface::Direct> {
+        None
+    }
+    /// The window needs its picture again before the next frame.
+    #[cfg(sdl_surface)]
+    fn expose(&mut self) {}
+    #[cfg(sdl_surface)]
+    fn device_lost(&mut self) {}
     fn check_next_upload(&mut self) {}
     fn decoder_output(&mut self, _: &FrameMeta) -> u64 {
         0
@@ -217,6 +227,8 @@ pub(super) struct SdlRenderer<'a> {
     #[cfg(sdl_presenter)]
     pub(super) drawing: Option<drawing::GlDrawing>,
     pub(super) overlay: SubmitGraph,
+    #[cfg(sdl_surface)]
+    pub(super) direct: Option<surface::Direct>,
     pub(super) canvas: &'a mut Canvas<Window>,
     pub(super) texture: Texture<'a>,
     pub(super) feedback: Option<WaylandFeedback>,
@@ -230,6 +242,26 @@ crate::plugins::builtin!(
 );
 
 impl Renderer for SdlRenderer<'_> {
+    #[cfg(sdl_surface)]
+    fn direct(&self) -> Option<&surface::Direct> {
+        self.direct.as_ref()
+    }
+    #[cfg(sdl_surface)]
+    fn expose(&mut self) {
+        if let Some(direct) = self.direct.as_ref().filter(|d| d.can_redraw()) {
+            self.canvas.clear();
+            if direct.redraw(self.canvas) {
+                self.hud.draw(self.canvas, self.feedback.as_ref());
+            }
+            self.canvas.present();
+        }
+    }
+    #[cfg(sdl_surface)]
+    fn device_lost(&mut self) {
+        if let Some(direct) = &self.direct {
+            direct.device_lost();
+        }
+    }
     fn start_trace(&mut self, _: &crate::diagnostics::Trace) {
         self.trace_sample = Some(Default::default());
     }
@@ -314,6 +346,10 @@ impl Renderer for SdlRenderer<'_> {
     }
     #[cfg(sdl_presenter)]
     fn reset_timing(&mut self) {
+        #[cfg(sdl_surface)]
+        if let Some(direct) = &self.direct {
+            direct.reset();
+        }
         self.hud.reset();
         if let Some(d) = &mut self.drawing {
             d.reset();
@@ -333,10 +369,35 @@ impl Renderer for SdlRenderer<'_> {
         if let Some(sample) = &mut self.trace_sample {
             *sample = frame.trace_sample(id);
         }
-        self.texture
-            .update(None, &frame.0, frame.3.width as usize)?;
+        // A frame held by `direct` has no pixels to upload.
+        #[cfg(sdl_surface)]
+        let direct = self.direct.as_ref().filter(|d| d.holds(&frame.1));
+        #[cfg(not(sdl_surface))]
+        let direct: Option<()> = None;
+        if direct.is_none() {
+            #[cfg(sdl_surface)]
+            if let Some(direct) = &self.direct {
+                direct.reset();
+            }
+            self.texture
+                .update(None, &frame.0, frame.3.width as usize)?;
+        }
         self.canvas.clear();
-        self.canvas.copy(&self.texture, None, None)?;
+        if direct.is_none() {
+            self.canvas.copy(&self.texture, None, None)?;
+        }
+        #[cfg(sdl_surface)]
+        let mut drawn = true;
+        #[cfg(sdl_surface)]
+        if let Some(direct) = direct {
+            match direct.draw(self.canvas, id)? {
+                Some(surface::Drawn::Picture) => {}
+                // Presenting lets SDL finish and look for a new drawable.
+                Some(surface::Drawn::NoPass) => drawn = false,
+                // The previous picture stays on screen.
+                None => return Ok(Submission::Skipped),
+            }
+        }
         // A generated picture has no source time, so FSR must not see it.
         #[cfg(sdl_presenter)]
         let mut repair = self.repair.as_deref_mut().filter(|_| !frame.1.generated());
@@ -397,6 +458,11 @@ impl Renderer for SdlRenderer<'_> {
         #[cfg(sdl_presenter)]
         let submit = unsafe { ml_frame_clock() };
         self.canvas.present();
+        #[cfg(sdl_surface)]
+        if !drawn {
+            unsafe { sdl_hud::ml_stats_render(ml_frame_clock(), frame.4, start, submit, 0, -1) };
+            return Ok(Submission::Skipped);
+        }
         #[cfg(sdl_presenter)]
         {
             if let Some(sample) = &mut self.trace_sample {

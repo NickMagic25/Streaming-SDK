@@ -13,6 +13,10 @@ mod dxgi;
 #[cfg(linux_pyrowave)]
 mod fsr_trace;
 mod layers;
+#[cfg(sdl_surface)]
+mod surface;
+#[cfg(sdl_surface)]
+pub(crate) use surface::Required as ZeroCopyRequired;
 #[cfg(streaming_media)]
 mod timing_snapshot;
 #[cfg(linux_pyrowave)]
@@ -1401,6 +1405,9 @@ struct Output {
     #[cfg(sdl_presenter)]
     drawing: Option<drawing::GlDrawing>,
     canvas: Canvas<Window>,
+    // Reports after the canvas is gone.
+    #[cfg(sdl_surface)]
+    surface: surface::Session,
     events: sdl3::EventPump,
     decoder: Decoder,
     driver: &'static str,
@@ -1557,6 +1564,8 @@ impl Output {
                     None
                 }),
             canvas,
+            #[cfg(sdl_surface)]
+            surface: surface::Session::from_env(),
             events,
             decoder,
             driver,
@@ -1567,6 +1576,13 @@ impl Output {
     fn playback<T>(&mut self, run: impl FnOnce(&mut Playback<'_>) -> Result<T>) -> Result<T> {
         let creator = self.canvas.texture_creator();
         let texture = picture_texture(&creator, self.decoder.mode)?;
+        #[cfg(sdl_surface)]
+        let direct = self.surface.open(
+            &self.canvas,
+            &texture,
+            self.decoder.mode,
+            self.decoder.profile,
+        )?;
         let window = self.canvas.window().clone();
         #[cfg(sdl_presenter)]
         let (feedback, scheduled, adaptive) =
@@ -1584,6 +1600,8 @@ impl Output {
             #[cfg(sdl_presenter)]
             drawing: self.drawing.take(),
             overlay: Default::default(),
+            #[cfg(sdl_surface)]
+            direct,
             canvas: &mut self.canvas,
             texture,
             #[cfg(sdl_presenter)]
@@ -1892,7 +1910,18 @@ impl Playback<'_> {
                 return true;
             }
         }
+        #[cfg(sdl_surface)]
+        let (mut exposed, mut lost) = (false, false);
         let quit = self.events.poll_iter().any(|event| {
+            #[cfg(sdl_surface)]
+            match event {
+                Event::RenderDeviceLost { .. } | Event::RenderDeviceReset { .. } => lost = true,
+                Event::Window {
+                    win_event: WindowEvent::Exposed | WindowEvent::PixelSizeChanged(..),
+                    ..
+                } => exposed = true,
+                _ => (),
+            }
             let handled = self.capture.as_mut().is_some_and(|c| c.event(&event));
             match event {
                 Event::AppTerminating { .. } => return true,
@@ -1986,6 +2015,12 @@ impl Playback<'_> {
                     }
             )
         });
+        #[cfg(sdl_surface)]
+        if lost {
+            self.renderer.device_lost();
+        } else if exposed && !quit {
+            self.renderer.expose();
+        }
         self.renderer.poll_feedback();
         if let Some(trace) = &mut self.trace {
             trace.resolve(|id, sample| self.renderer.resolve_trace(id, sample));
@@ -2099,12 +2134,51 @@ impl Playback<'_> {
                 && self.oracle.is_none()
                 && !self.stats.measure_motion)
                 .then_some((&mut *self.renderer as &mut dyn Renderer, next_id));
-            match self.decoder.receive(
+            // Only the renderer may consume a decoded surface. Anything that
+            // reads the planes, or shows a picture twice, needs the download.
+            #[cfg(sdl_surface)]
+            let id = self.presentation_id(self.stats.decoded + 1);
+            #[cfg(sdl_surface)]
+            let direct = self.renderer.direct();
+            #[cfg(sdl_surface)]
+            let refused = direct.and_then(|direct| {
+                let eligible = self.decoder.hardware
+                    && matches!(self.decoder.handle, DecoderHandle::Linked(..))
+                    && !self.overlap_input
+                    && self.deferred.is_none()
+                    && self.post.is_empty()
+                    && self.digest.is_none()
+                    && self.processed_digest.is_none()
+                    && self.oracle.is_none()
+                    && !self.stats.measure_motion
+                    && self.redraw.is_none()
+                    && !self.renderer.can_redraw();
+                direct
+                    .disabled()
+                    .or((!eligible).then_some(surface::Reason::Setup))
+            });
+            #[cfg(sdl_surface)]
+            let received = match (direct, refused) {
+                (Some(direct), None) => self.decoder.receive_direct(&mut frame, direct, id),
+                (Some(direct), Some(reason)) => {
+                    self.decoder.receive(&mut frame, unit).and_then(|output| {
+                        if matches!(output, DecodeOutput::Frame) {
+                            direct.downloaded(&frame.1);
+                            direct.fallback(reason, id)?;
+                        }
+                        Ok(output)
+                    })
+                }
+                (None, _) => self.decoder.receive(&mut frame, unit),
+            };
+            #[cfg(not(sdl_surface))]
+            let received = self.decoder.receive(
                 &mut frame,
                 unit,
                 #[cfg(windows)]
                 direct,
-            ) {
+            );
+            match received {
                 Ok(DecodeOutput::Frame) => {
                     frame.4 = self.renderer.decoder_output(&frame.1);
                 }
@@ -2135,13 +2209,26 @@ impl Playback<'_> {
                 }
                 Err(error) => {
                     self.frames.push(frame);
+                    // Not a decoder fault: software decoding cannot help.
+                    #[cfg(sdl_surface)]
+                    if error.is::<ZeroCopyRequired>() {
+                        return Err(error);
+                    }
                     crate::session::wire::decode_error();
                     return self.decoder_error(error);
                 }
             }
             if self.decoder.hardware && !self.hardware_verified {
                 self.hardware_verified = true;
-                if frame.0.is_empty() {
+                #[cfg(sdl_surface)]
+                let direct = self.renderer.direct().is_some_and(|d| d.holds(&frame.1));
+                #[cfg(not(sdl_surface))]
+                let direct = false;
+                if direct {
+                    println!(
+                        "[decode] hardware frame verified and passed to SDL without a download"
+                    );
+                } else if frame.0.is_empty() {
                     println!(
                         "[decode] GPU-resident PyroWave {}x{} {} {} HDR active={}",
                         frame.3.width,
@@ -2715,9 +2802,14 @@ pub fn fixture(
         if feedback {
             playback.enable_wayland_feedback();
         }
-        playback.stats.measure_motion = true;
-        playback.processed_digest = Some(openssl::sha::Sha256::new());
-        playback.digest = Some(openssl::sha::Sha256::new());
+        // Digests and motion need downloaded pictures.
+        #[cfg(sdl_surface)]
+        let measured = !surface::requested();
+        #[cfg(not(sdl_surface))]
+        let measured = true;
+        playback.stats.measure_motion = measured;
+        playback.processed_digest = measured.then(openssl::sha::Sha256::new);
+        playback.digest = measured.then(openssl::sha::Sha256::new);
         let mut queue = Queue::default();
         let fixture_start = Instant::now();
         for sequence in 0..600 {
@@ -2748,29 +2840,30 @@ pub fn fixture(
         #[cfg(target_os = "android")]
         playback.drain_fixture()?;
         playback.report();
-        println!(
-            "canonical planar SHA-256: {}",
-            hex::encode(playback.digest.take().expect("fixture digest").finish())
-        );
-        println!(
-            "renderer input YUV{}P{} SHA-256: {}",
-            if preference.profile().full() {
-                "444"
-            } else {
-                "420"
-            },
-            if preference.profile().ten() {
-                "10LE"
-            } else {
-                ""
-            },
-            hex::encode(playback.processed_digest.take().unwrap().finish())
-        );
+        if let Some(digest) = playback.digest.take() {
+            println!("canonical planar SHA-256: {}", hex::encode(digest.finish()));
+        }
+        if let Some(digest) = playback.processed_digest.take() {
+            println!(
+                "renderer input YUV{}P{} SHA-256: {}",
+                if preference.profile().full() {
+                    "444"
+                } else {
+                    "420"
+                },
+                if preference.profile().ten() {
+                    "10LE"
+                } else {
+                    ""
+                },
+                hex::encode(digest.finish())
+            );
+        }
         queue.close();
         if playback.recovering() {
             return Err("fixture ended before software IDR recovery".into());
         }
-        if playback.stats.changes < 2 {
+        if measured && playback.stats.changes < 2 {
             return Err(
                 "fixture requires at least three successive distinct presented frames".into(),
             );

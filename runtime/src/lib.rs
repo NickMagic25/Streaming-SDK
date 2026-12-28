@@ -147,6 +147,13 @@ fn backend_main() -> ExitCode {
     CLI.store(true, Ordering::Relaxed);
     match run() {
         Ok(()) => ExitCode::SUCCESS,
+        // Tests and benchmarks tell this apart from an ordinary failure. The
+        // embedding ABI reports success or failure only, so exit here.
+        #[cfg(sdl_surface)]
+        Err(error) if error.is::<video::ZeroCopyRequired>() => {
+            eprintln!("{error}");
+            std::process::exit(3)
+        }
         Err(error) => {
             match env::args_os()
                 .nth(1)
