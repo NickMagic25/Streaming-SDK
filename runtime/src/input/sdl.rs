@@ -1,5 +1,5 @@
-//! SDL is already shipped with the viewer. Use its mapped buttons (south, east,
-//! west and north are positional) and let the existing GameStream sink present player one.
+//! SDL is already shipped with the viewer. Use its mapped buttons, with the face
+//! buttons by label, and let the existing GameStream sink present player one.
 use super::{Contact, Family, Pad, Sample, TOUCHPAD_CLICK, Touchpad};
 use sdl3::sys::{gamepad::*, hints::*, init::*, joystick::*, power::*, sensor::*};
 use std::ptr::NonNull;
@@ -31,6 +31,7 @@ struct Controller {
     id: SDL_JoystickID,
     handle: NonNull<SDL_Gamepad>,
     model: SdlModel,
+    faces: [SDL_GamepadButton; 4],
     #[cfg(sdl_controllers)]
     supported_buttons: u32,
     #[cfg(sdl_controllers)]
@@ -232,7 +233,10 @@ impl Mapping {
 
 // Use the same selection for capability discovery and polling. Guide is local
 // to the viewer. Applications using SdlGamepad directly can still forward it.
-fn mapped_buttons(mut include: impl FnMut(SDL_GamepadButton) -> bool) -> u32 {
+fn mapped_buttons(
+    faces: [SDL_GamepadButton; 4],
+    mut include: impl FnMut(SDL_GamepadButton) -> bool,
+) -> u32 {
     let mut bits = 0;
     for button in BUTTONS.into_iter().chain([
         SDL_GAMEPAD_BUTTON_MISC1,
@@ -242,10 +246,24 @@ fn mapped_buttons(mut include: impl FnMut(SDL_GamepadButton) -> bool) -> u32 {
         SDL_GAMEPAD_BUTTON_LEFT_PADDLE2,
     ]) {
         if include(button) {
-            bits |= 1 << button.0;
+            let sent = faces.get(button.0 as usize).unwrap_or(&button);
+            bits |= 1 << sent.0;
         }
     }
     bits
+}
+
+/// What to send for the south, east, west and north button. SDL 3 reports the
+/// position, but a host expects A for the button that says A, which is the east
+/// one on a Nintendo pad. SDL 2 did this itself, unless its hint was off.
+fn faces(label: impl Fn(SDL_GamepadButton) -> SDL_GamepadButtonLabel) -> [SDL_GamepadButton; 4] {
+    [BUTTONS[0], BUTTONS[1], BUTTONS[2], BUTTONS[3]].map(|button| match label(button) {
+        SDL_GAMEPAD_BUTTON_LABEL_A => SDL_GAMEPAD_BUTTON_SOUTH,
+        SDL_GAMEPAD_BUTTON_LABEL_B => SDL_GAMEPAD_BUTTON_EAST,
+        SDL_GAMEPAD_BUTTON_LABEL_X => SDL_GAMEPAD_BUTTON_WEST,
+        SDL_GAMEPAD_BUTTON_LABEL_Y => SDL_GAMEPAD_BUTTON_NORTH,
+        _ => button,
+    })
 }
 
 impl Controller {
@@ -262,7 +280,9 @@ impl Controller {
         let handle = self.handle.as_ptr();
         let mut sample = SdlGamepad::default();
         // SAFETY: the handle remains open and SDL's joystick lock keeps the sample coherent.
-        sample.buttons = mapped_buttons(|button| unsafe { SDL_GetGamepadButton(handle, button) });
+        sample.buttons = mapped_buttons(self.faces, |button| unsafe {
+            SDL_GetGamepadButton(handle, button)
+        });
         let axis = |a| unsafe { SDL_GetGamepadAxis(handle, a) };
         sample.axes = [
             axis(SDL_GAMEPAD_AXIS_LEFTX),
@@ -464,11 +484,23 @@ impl Pads {
                         SDL_GetGamepadProduct(handle.as_ptr()),
                     )
                 };
+                // SDL 3 no longer acts on the hint, but still reads it.
+                let labels = unsafe {
+                    SDL_GetHintBoolean(c"SDL_GAMECONTROLLER_USE_BUTTON_LABELS".as_ptr(), true)
+                };
+                let faces = faces(|button| {
+                    if labels {
+                        // SAFETY: the handle was opened above.
+                        unsafe { SDL_GetGamepadButtonLabel(handle.as_ptr(), button) }
+                    } else {
+                        SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN
+                    }
+                });
                 // Keep the standard buttons available for desktop mappings.
                 // Query optional controls once, while opening the device.
                 #[cfg(sdl_controllers)]
                 let supported_buttons = SdlGamepad {
-                    buttons: mapped_buttons(|button| unsafe {
+                    buttons: mapped_buttons(faces, |button| unsafe {
                         SDL_GamepadHasButton(handle.as_ptr(), button)
                     }),
                     ..Default::default()
@@ -484,6 +516,7 @@ impl Pads {
                     #[cfg(target_os = "linux")]
                     retry_touch: None,
                     model,
+                    faces,
                     #[cfg(sdl_controllers)]
                     supported_buttons,
                     #[cfg(sdl_controllers)]
@@ -811,6 +844,33 @@ mod tests {
     }
 
     #[test]
+    fn face_buttons_are_sent_by_label() {
+        use SDL_GamepadType as Type;
+        const A: u32 = 0x1000;
+        const B: u32 = 0x2000;
+        const X: u32 = 0x4000;
+        const Y: u32 = 0x8000;
+        // South, east, west, north.
+        for (kind, expected) in [
+            (Type::XBOXONE, [A, B, X, Y]),
+            (Type::PS5, [A, B, X, Y]),
+            (Type::NINTENDO_SWITCH_PRO, [B, A, Y, X]),
+            (Type::NINTENDO_SWITCH_JOYCON_PAIR, [B, A, Y, X]),
+            (Type::GAMECUBE, [A, X, B, Y]),
+        ] {
+            // SAFETY: a lookup in a static table.
+            let faces = faces(|b| unsafe { SDL_GetGamepadButtonLabelForType(kind, b) });
+            for (button, expected) in BUTTONS.into_iter().zip(expected) {
+                let sample = SdlGamepad {
+                    buttons: mapped_buttons(faces, |b| b == button),
+                    ..Default::default()
+                };
+                assert_eq!(sample.moonlight().buttons, expected, "{kind:?} {button:?}");
+            }
+        }
+    }
+
+    #[test]
     fn viewer_maps_extended_controls_and_reserves_guide() {
         let reply = crate::plugins::sdk_worker::Builtin::new("core.sdl-gamepad")
             .unwrap()
@@ -827,7 +887,9 @@ mod tests {
             (SDL_GAMEPAD_BUTTON_TOUCHPAD, 0x10_0000),
         ] {
             let sample = SdlGamepad {
-                buttons: mapped_buttons(|b| b == button),
+                buttons: mapped_buttons(faces(|_| SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN), |b| {
+                    b == button
+                }),
                 ..Default::default()
             };
             assert_eq!(sample.moonlight().buttons, expected);
