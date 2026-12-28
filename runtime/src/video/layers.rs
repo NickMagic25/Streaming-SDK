@@ -385,11 +385,17 @@ impl Renderer for SdlRenderer<'_> {
     #[cfg(sdl_surface)]
     fn expose(&mut self) {
         if let Some(direct) = self.direct.as_ref().filter(|d| d.can_redraw()) {
-            self.canvas.clear();
-            if direct.redraw(self.canvas) {
-                self.hud.draw(self.canvas, self.feedback.as_ref());
+            if !direct.redraw(self.canvas) {
+                return;
             }
-            self.canvas.present();
+            let top = self.hud.draw(self.canvas, self.feedback.as_ref());
+            if self.overlay.enabled {
+                // The next frame reports and disables a broken overlay.
+                let _ = self.overlay.draw(self.canvas, top, self.policy);
+            }
+            if !self.canvas.present() {
+                eprintln!("[zerocopy] redraw: {}", sdl3::get_error());
+            }
         }
     }
     #[cfg(sdl_surface)]
