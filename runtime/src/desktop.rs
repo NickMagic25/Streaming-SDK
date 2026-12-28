@@ -703,20 +703,29 @@ impl Capture {
             _ => (),
         }
     }
-    /// SDL reports fractions of a unit. Reports are whole, so carry the rest.
+    /// SDL reports fractions of a unit. Reports are whole, so carry the rest,
+    /// but not that of touches or of motion that is not ours to report.
     fn whole(&mut self, e: &Event) -> Option<Event> {
         let mut e = e.clone();
         let Event::MouseMotion {
-            x, y, xrel, yrel, ..
+            which,
+            x,
+            y,
+            xrel,
+            yrel,
+            ..
         } = &mut e
         else {
             return None;
         };
+        let carry = self.acquired && *which != u32::MAX; // SDL_TOUCH_MOUSEID
         (*x, *y) = (x.trunc(), y.trunc());
         for (rel, rest) in [(xrel, &mut self.rest.0), (yrel, &mut self.rest.1)] {
-            let sum = *rel + *rest;
+            let sum = if carry { *rel + *rest } else { *rel };
             *rel = sum.trunc();
-            *rest = sum - *rel;
+            if carry {
+                *rest = sum - *rel;
+            }
         }
         Some(e)
     }
