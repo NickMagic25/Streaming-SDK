@@ -228,16 +228,32 @@ int32_t ml_surface_redraw(MlSurface *surface, SDL_Renderer *renderer, const SDL_
   }
 }
 
+// SDL drops an unpresented command buffer without committing it, and Metal then
+// never lets go of what is bound to it. Queueing the clip rectangle again makes
+// SDL commit the buffer without starting another pass.
+static void commit_unpresented(SDL_Renderer *renderer) {
+  SDL_Rect clip;
+  const bool clipped = SDL_RenderClipEnabled(renderer);
+  SDL_GetRenderClipRect(renderer, &clip);
+  // Only a changed rectangle is queued, so change it and put it back.
+  SDL_SetRenderClipRect(renderer, clipped ? NULL : &(SDL_Rect){0, 0, 1, 1});
+  SDL_SetRenderClipRect(renderer, clipped ? &clip : NULL);
+  SDL_FlushRenderer(renderer);
+}
+
 void ml_surface_reset(MlSurface *surface) {
   @autoreleasepool {
     MlSurfaceContext *s = context(surface);
+    commit_unpresented(s->renderer);
     s->pending = s->current = nil;
   }
 }
 
 void ml_surface_close(MlSurface *surface) {
   @autoreleasepool {
-    if (surface) CFRelease(surface);
+    if (!surface) return;
+    ml_surface_reset(surface);
+    CFRelease(surface);
   }
 }
 
