@@ -542,19 +542,23 @@ impl Renderer for SdlRenderer<'_> {
             self.texture
                 .update(None, &frame.0, frame.3.width as usize)?;
         }
-        self.canvas.clear();
         if direct.is_none() {
+            self.canvas.clear();
             self.canvas.copy(&self.texture, None, None)?;
         }
-        #[cfg(sdl_surface)]
-        let mut drawn = true;
         #[cfg(sdl_surface)]
         if let Some(direct) = direct {
             match direct.draw(self.canvas, id)? {
                 Some(surface::Drawn::Picture) => {}
-                // Presenting lets SDL finish and look for a new drawable.
-                Some(surface::Drawn::NoPass) => drawn = false,
-                // The previous picture stays on screen.
+                // The previous picture stays on screen. Presenting now could
+                // show black. The next draw looks for a drawable again.
+                Some(surface::Drawn::NoPass) => {
+                    unsafe {
+                        let now = ml_frame_clock();
+                        sdl_hud::ml_stats_render(now, frame.4, start, now, 0, -1);
+                    }
+                    return Ok(Submission::Skipped);
+                }
                 None => return Ok(Submission::Skipped),
             }
         }
@@ -647,11 +651,6 @@ impl Renderer for SdlRenderer<'_> {
         if let Some(f) = &self.feedback {
             // SAFETY: borrow ends before the next window event or present.
             unsafe { ml_feedback_after_present(f.0.as_ptr()) }
-        }
-        #[cfg(sdl_surface)]
-        if !drawn {
-            unsafe { sdl_hud::ml_stats_render(ml_frame_clock(), frame.4, start, submit, 0, -1) };
-            return Ok(Submission::Skipped);
         }
         #[cfg(sdl_presenter)]
         {

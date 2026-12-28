@@ -194,7 +194,13 @@ int32_t ml_surface_import(void *ctx, void *pixel_buffer, const MlSurfaceColour *
 
 static int32_t draw_picture(MlSurfaceContext *s, SDL_Renderer *renderer, MlPicture *picture,
                             const SDL_FRect *dst, _Atomic uint64_t *count) {
-  if (!SDL_RenderTexture(renderer, picture->texture, NULL, dst))
+  // Get the drawable first. SDL silently discards draws while it has none, and
+  // could still find one afterwards. It keeps this one until the present.
+  if (!SDL_GetRenderMetalCommandEncoder(renderer)) {
+    atomic_fetch_add(&counters.no_pass, 1);
+    return ML_SURFACE_NO_PASS;
+  }
+  if (!SDL_RenderClear(renderer) || !SDL_RenderTexture(renderer, picture->texture, NULL, dst))
     return fail(s, ML_SURFACE_IMPORT, SDL_GetError());
   // This flushes the draw into the command buffer the encoder belongs to. Any
   // SDL call in between could commit that buffer without the lease.

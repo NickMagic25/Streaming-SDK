@@ -301,7 +301,7 @@ impl Direct {
     }
 
     /// Draws a frame that `holds`. None if a reset has dropped its picture.
-    /// The caller has cleared the canvas, may draw on top and presents.
+    /// Clears the canvas. The caller may draw on top and presents a picture.
     pub(super) fn draw(&self, canvas: &Canvas<Window>, id: u64) -> Result<Option<Drawn>> {
         if !self.pending.replace(false) {
             return Ok(None);

@@ -38,7 +38,8 @@ typedef struct {
 int32_t ml_surface_open(SDL_Renderer *, uint32_t width, uint32_t height, int32_t linear, MlSurface **out);
 // Borrows the CVPixelBuffer. An MlSurfaceImport.
 int32_t ml_surface_import(void *ctx /* MlSurface */, void *pixel_buffer, const MlSurfaceColour *);
-// The newest import becomes current.
+// Clears the target and draws the newest import. After ML_SURFACE_NO_PASS there
+// is nothing to present.
 int32_t ml_surface_draw(MlSurface *, SDL_Renderer *, const SDL_FRect *dst);
 // The current picture again.
 int32_t ml_surface_redraw(MlSurface *, SDL_Renderer *, const SDL_FRect *dst);
