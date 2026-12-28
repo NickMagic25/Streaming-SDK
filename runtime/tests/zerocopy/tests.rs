@@ -9,6 +9,7 @@ use super::{
 use sdl3::sys::{self, blendmode::*, pixels::*, render::*, surface::SDL_ScaleMode, video::*};
 use std::{
     env,
+    path::PathBuf,
     process::{Command, ExitCode},
     ptr,
     time::Instant,
@@ -332,12 +333,16 @@ pub fn stress() -> Outcome {
             screen.bind(None)?;
             n += BATCH;
         } else {
-            frame(n)?;
-            screen.clear();
-            surface.must_draw(dst)?;
-            screen.load(RECTS);
+            // Two frames to a present: the first one's buffer may be refilled
+            // only if something fails to hold it, and the permits run short.
+            for _ in 0..if n % 50 == 48 { 1 } else { 2 } {
+                frame(n)?;
+                screen.clear();
+                surface.must_draw(dst)?;
+                screen.load(RECTS);
+                n += 1;
+            }
             screen.present();
-            n += 1;
         }
     }
     drop(surface);
@@ -853,19 +858,38 @@ pub fn occluded() -> Outcome {
     }
     screen.pump(1000);
     let restored = cycles(20, &mut current)?;
+    screen.pump(100);
+
+    // No drawable at all: nothing is encoded and the picture stays current.
+    let starved = NoDrawable::new(unsafe { SDL_GetRenderMetalLayer(screen.renderer) });
+    let mut statuses = Vec::new();
+    screen.clear();
+    solid(&surface, 1000)?;
+    statuses.push(surface.draw(whole(&screen)));
+    screen.present();
+    screen.clear();
+    statuses.push(surface.redraw(whole(&screen)));
+    screen.present();
+    drop(starved);
+    screen.pump(100);
     screen.clear();
     surface.must_redraw(whole(&screen))?;
-    let error = shows(&screen, current)?;
+    let error = shows(&screen, 1000).map_err(|e| format!("after the layer came back: {e}"))?;
     screen.present();
     drop(surface);
     drained()?;
     let end = balanced(before)?;
     let counted = end.no_pass - before.no_pass;
+    let starved_statuses: Vec<_> = statuses.iter().map(|&s| status_name(s)).collect();
+    let starved_no_pass = statuses.iter().filter(|&&s| s == NO_PASS).count() as u64;
     let detail = format!(
-        "minimised={minimised} while_minimised ok={hidden_ok} no_pass={hidden_no_pass} after_restore ok={} no_pass={} counted_no_pass={counted} max_error={error} live=0",
+        "minimised={minimised} while_minimised ok={hidden_ok} no_pass={hidden_no_pass} after_restore ok={} no_pass={} no_drawable={starved_statuses:?} counted_no_pass={counted} max_error={error} live=0",
         restored.0, restored.1
     );
-    if !minimised || counted == 0 || counted != hidden_no_pass + restored.1 {
+    if !minimised
+        || starved_no_pass != 2
+        || counted != hidden_no_pass + restored.1 + starved_no_pass
+    {
         return Err(detail);
     }
     Ok(detail)
@@ -960,10 +984,36 @@ pub fn leaks_child(zero_copy: bool) -> ExitCode {
     }
 }
 
+/// SIP drops DYLD_* when /usr/bin/leaks starts, so libraries installed as
+/// @loader_path/../Frameworks need that layout around the executable.
+fn staged() -> Result<(Option<tempfile::TempDir>, PathBuf), String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let Some(libraries) = env::var_os("DYLD_LIBRARY_PATH") else {
+        return Ok((None, exe));
+    };
+    let io = |e: std::io::Error| format!("stage for leaks: {e}");
+    let dir = tempfile::tempdir().map_err(io)?;
+    let copy = dir.path().join("MacOS/sdl_zerocopy");
+    std::fs::create_dir(dir.path().join("MacOS")).map_err(io)?;
+    std::fs::copy(&exe, &copy).map_err(io)?;
+    let frameworks = dir.path().join("Frameworks");
+    std::fs::create_dir(&frameworks).map_err(io)?;
+    // Cargo adds its own directories to the variable; only dylibs matter.
+    for source in env::split_paths(&libraries) {
+        for entry in std::fs::read_dir(source).into_iter().flatten() {
+            let path = entry.map_err(io)?.path();
+            let to = frameworks.join(path.file_name().unwrap());
+            if path.extension().is_some_and(|e| e == "dylib") && !to.exists() {
+                std::fs::copy(&path, to).map_err(io)?;
+            }
+        }
+    }
+    Ok((Some(dir), copy))
+}
+
 /// (leaks, bytes) and the report lines that name this path.
 fn run_leaks(mode: &str) -> Result<(u64, u64, Vec<String>), String> {
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
-    // SIP drops DYLD_* here; the libraries are found through the rpath.
+    let (_dir, exe) = staged()?;
     let out = Command::new("/usr/bin/leaks")
         .args(["--atExit", "--"])
         .arg(exe)

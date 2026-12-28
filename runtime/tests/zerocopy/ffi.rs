@@ -154,6 +154,8 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
+    pub fn sel_registerName(name: *const c_char) -> *const c_void;
+    pub fn objc_msgSend();
     pub fn objc_autoreleasePoolPush() -> *mut c_void;
     pub fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
@@ -165,4 +167,46 @@ pub fn pooled<T>(body: impl FnOnce() -> T) -> T {
     let value = body();
     unsafe { objc_autoreleasePoolPop(pool) };
     value
+}
+
+/// A CAMetalLayer without a device has no drawable, so SDL has no render pass.
+/// A minimised window does not cause that here.
+pub struct NoDrawable {
+    layer: *mut c_void,
+    device: *mut c_void,
+}
+
+impl NoDrawable {
+    pub fn new(layer: *mut c_void) -> NoDrawable {
+        type Get = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+        let send = objc_msgSend as unsafe extern "C" fn();
+        // SAFETY: `device` takes no arguments; the renderer keeps the device alive.
+        let device = pooled(|| unsafe {
+            std::mem::transmute::<unsafe extern "C" fn(), Get>(send)(
+                layer,
+                sel_registerName(c"device".as_ptr()),
+            )
+        });
+        set_device(layer, std::ptr::null_mut());
+        NoDrawable { layer, device }
+    }
+}
+
+fn set_device(layer: *mut c_void, device: *mut c_void) {
+    type Set = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void);
+    let send = objc_msgSend as unsafe extern "C" fn();
+    // SAFETY: `setDevice:` takes an MTLDevice or nil.
+    pooled(|| unsafe {
+        std::mem::transmute::<unsafe extern "C" fn(), Set>(send)(
+            layer,
+            sel_registerName(c"setDevice:".as_ptr()),
+            device,
+        )
+    });
+}
+
+impl Drop for NoDrawable {
+    fn drop(&mut self) {
+        set_device(self.layer, self.device);
+    }
 }

@@ -75,8 +75,8 @@ fn put_ue(bits: &mut Vec<u8>, value: u32) {
     bits.extend((0..width).rev().map(|i| (code >> i & 1) as u8));
 }
 
-/// An HEVC SPS with a conformance window that crops two columns on the left.
-fn crop_sps(nal: &[u8]) -> Result<Vec<u8>, String> {
+/// An SPS as its two header bytes and RBSP bits.
+fn unpack(nal: &[u8]) -> (&[u8], Vec<u8>) {
     let mut rbsp = Vec::new();
     let mut zeros = 0;
     for &byte in &nal[2..] {
@@ -87,11 +87,35 @@ fn crop_sps(nal: &[u8]) -> Result<Vec<u8>, String> {
         zeros = if byte == 0 { zeros + 1 } else { 0 };
         rbsp.push(byte);
     }
-    let bits: Vec<u8> = rbsp
+    let bits = rbsp
         .iter()
         .flat_map(|b| (0..8).rev().map(move |i| b >> i & 1))
         .collect();
-    if rbsp[0] >> 1 & 7 != 0 {
+    (&nal[..2], bits)
+}
+
+fn pack(header: &[u8], mut bits: Vec<u8>) -> Vec<u8> {
+    bits.resize(bits.len().next_multiple_of(8), 0);
+    let mut nal = header.to_vec();
+    let mut zeros = 0;
+    for byte in bits
+        .chunks(8)
+        .map(|c| c.iter().fold(0, |b, &bit| b << 1 | bit))
+    {
+        if zeros >= 2 && byte <= 3 {
+            nal.push(3);
+            zeros = 0;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        nal.push(byte);
+    }
+    nal
+}
+
+/// An HEVC SPS with a conformance window that crops two columns on the left.
+fn crop_sps(nal: &[u8]) -> Result<Vec<u8>, String> {
+    let (header, bits) = unpack(nal);
+    if nal[2] >> 1 & 7 != 0 {
         return Err("clip has temporal sub-layers".into());
     }
     // VPS id, sub-layers, nesting, then a 96-bit profile_tier_level.
@@ -112,25 +136,39 @@ fn crop_sps(nal: &[u8]) -> Result<Vec<u8>, String> {
     }
     let stop = bits.iter().rposition(|&b| b == 1).ok_or("no stop bit")?;
     out.extend_from_slice(&bits[at + 1..=stop]);
-    out.resize(out.len().next_multiple_of(8), 0);
-    let mut cropped = nal[..2].to_vec();
-    let mut zeros = 0;
-    for byte in out
-        .chunks(8)
-        .map(|c| c.iter().fold(0, |b, &bit| b << 1 | bit))
-    {
-        if zeros >= 2 && byte <= 3 {
-            cropped.push(3);
-            zeros = 0;
-        }
-        zeros = if byte == 0 { zeros + 1 } else { 0 };
-        cropped.push(byte);
-    }
-    Ok(cropped)
+    Ok(pack(header, out))
 }
 
-/// Every SPS of an Annex B access unit, cropped.
-fn crop(unit: &[u8]) -> Result<(Vec<u8>, usize), String> {
+/// The same SPS tagged BT.2020 primaries and matrix, BT.709 transfer.
+fn wide_sps(nal: &[u8]) -> Result<Vec<u8>, String> {
+    let (header, mut bits) = unpack(nal);
+    // video_full_range_flag 0, colour_description_present 1, then 1, 1, 1.
+    let tags = |p: u8, t: u8, m: u8| {
+        let mut out = vec![0, 1];
+        for byte in [p, t, m] {
+            out.extend((0..8).rev().map(|i| byte >> i & 1));
+        }
+        out
+    };
+    let old = tags(1, 1, 1);
+    let found: Vec<usize> = (0..bits.len() - old.len())
+        .filter(|&i| bits[i..i + old.len()] == old[..])
+        .collect();
+    let [at] = found[..] else {
+        return Err(format!(
+            "{} BT.709 colour descriptions in the SPS",
+            found.len()
+        ));
+    };
+    bits[at..at + old.len()].copy_from_slice(&tags(9, 1, 9));
+    Ok(pack(header, bits))
+}
+
+/// Apply `edit` to every SPS of an Annex B access unit.
+fn edit(
+    unit: &[u8],
+    edit: fn(&[u8]) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<u8>, usize), String> {
     let starts: Vec<usize> = (0..unit.len().saturating_sub(3))
         .filter(|&i| unit[i..i + 3] == [0, 0, 1])
         .map(|i| i + 3)
@@ -146,7 +184,7 @@ fn crop(unit: &[u8]) -> Result<(Vec<u8>, usize), String> {
         }
         out.extend([0, 0, 1]);
         if unit[start] >> 1 & 0x3f == 33 {
-            out.extend(crop_sps(&unit[start..end])?);
+            out.extend(edit(&unit[start..end])?);
             changed += 1;
         } else {
             out.extend_from_slice(&unit[start..end]);
@@ -178,10 +216,21 @@ impl Run {
 }
 
 fn play(dir: &Path, clip: &Path, profile: &str, zero_copy: &str) -> Result<Run, String> {
+    play_mode(dir, clip, profile, zero_copy, "2560x1440x120")
+}
+
+fn play_mode(
+    dir: &Path,
+    clip: &Path,
+    profile: &str,
+    zero_copy: &str,
+    mode: &str,
+) -> Result<Run, String> {
     let out = Command::new(env::current_exe().map_err(|e| e.to_string())?)
         .arg("video-fixture")
         .arg(clip)
-        .args(["--mode=2560x1440x120", "--decoder=hardware"])
+        .arg(format!("--mode={mode}"))
+        .arg("--decoder=hardware")
         .arg(format!("--profile={profile}"))
         .env(PLAY, dir)
         .env("STREAMING_SDL_ZEROCOPY", zero_copy)
@@ -235,24 +284,32 @@ pub fn fallback() -> Outcome {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let eight = units(&clips.join("1440p120-8.h265au"))?;
     let ten = units(&clips.join("1440p120-10.h265au"))?;
-    let mut changed = 0;
-    let cropped = eight
-        .iter()
-        .map(|unit| {
-            crop(unit).map(|(unit, n)| {
-                changed += n;
-                unit
+    let rewrite = |how: fn(&[u8]) -> Result<Vec<u8>, String>| {
+        let mut changed = 0;
+        let units = eight
+            .iter()
+            .map(|unit| {
+                edit(unit, how).map(|(unit, n)| {
+                    changed += n;
+                    unit
+                })
             })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if changed == 0 {
-        return Err("found no SPS to crop".into());
-    }
-    let [plain_path, ten_path, cropped_path] =
-        ["plain", "ten", "cropped"].map(|n| dir.path().join(n));
+            .collect::<Result<Vec<_>, _>>()?;
+        if changed == 0 {
+            return Err("found no SPS to rewrite".to_string());
+        }
+        Ok(units)
+    };
+    let [plain_path, ten_path, cropped_path, wide_path] =
+        ["plain", "ten", "cropped", "wide"].map(|n| dir.path().join(n));
     write(&plain_path, &eight)?;
     write(&ten_path, &ten)?;
-    write(&cropped_path, &cropped)?;
+    write(&cropped_path, &rewrite(crop_sps)?)?;
+    write(&wide_path, &rewrite(wide_sps)?)?;
+
+    for sub in ["data", "plugins"] {
+        std::fs::create_dir(dir.path().join(sub)).map_err(|e| e.to_string())?;
+    }
 
     let mut detail = Vec::new();
     // The control: the unchanged 8-bit clip goes direct from start to end.
@@ -277,19 +334,48 @@ pub fn fallback() -> Outcome {
         drawn.unwrap()
     ));
 
-    for (name, path, profile, reasons) in [
-        ("10bit", &ten_path, "hevc10", &["format", "metadata"][..]),
-        ("cropped", &cropped_path, "hevc", &["metadata"][..]),
-    ] {
-        detail.push(copied(
-            name,
-            &play(dir.path(), path, profile, "1")?,
-            reasons,
-        )?);
-        detail.push(required(
-            name,
-            &play(dir.path(), path, profile, "require")?,
-        )?);
+    let copy = play(dir.path(), &wide_path, "hevc", "1")?;
+    detail.push(copied("bt2020", &copy, &["metadata"])?);
+    detail.push(required(
+        "bt2020",
+        &play(dir.path(), &wide_path, "hevc", "require")?,
+    )?);
+
+    // VideoToolbox applies the cropping itself, so the decoder sees a smaller
+    // whole picture and there is nothing to fall back from. The design
+    // expected a copy with one `metadata` line.
+    let run = play_mode(
+        dir.path(),
+        &cropped_path,
+        "hevc",
+        "require",
+        "2558x1440x120",
+    )?;
+    if run.code != Some(0)
+        || run.closed("drawn").is_none_or(|n| n == 0)
+        || run.closed("imported") != run.closed("drawn")
+        || run.closed("live") != Some(0)
+    {
+        return Err(format!("cropped: exit {:?}: {}", run.code, run.tail()));
     }
+    detail.push(format!(
+        "cropped=direct(2558x1440 drawn={}, no fallback)",
+        run.closed("drawn").unwrap()
+    ));
+
+    // The built-in renderer takes no 10-bit on any path, so zero-copy can only
+    // be asked to leave that refusal as it is.
+    let refusal = |run: &Run| run.lines("The built-in SDL renderer supports 8-bit").len();
+    for zero_copy in ["0", "1", "require"] {
+        let run = play(dir.path(), &ten_path, "hevc10", zero_copy)?;
+        if run.code != Some(1) || refusal(&run) != 1 {
+            return Err(format!(
+                "10-bit with {zero_copy}: exit {:?}: {}",
+                run.code,
+                run.tail()
+            ));
+        }
+    }
+    detail.push("10bit=refused-by-builtin-renderer(0,1,require: exit 1)".into());
     Ok(detail.join(" "))
 }
