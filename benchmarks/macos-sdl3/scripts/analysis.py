@@ -10,6 +10,7 @@ from pathlib import Path
 MODES = {"1440p120": (2560, 1440, 120, 3600), "4k120": (3840, 2160, 120, 5300)}
 VARIANTS = ("F", "Z", "M", "X")
 BLOCKS = 5
+MAX_BLOCKS = BLOCKS + 2
 FRAMES = 960
 WARMUP = 360
 LIMITS = {
@@ -198,18 +199,28 @@ def block_numbers(group):
 
 def evaluate(blocks):
     passed = {mode: 0 for mode in MODES}
-    invalid = set(MODES) if len(blocks) != BLOCKS else set()
+    invalid_counts = dict.fromkeys(VARIANTS, 0)
+    scored = 0
     savings = []
     lines = []
     for index, runs in enumerate(blocks, 1):
+        problems = []
+        for mode in MODES:
+            for variant in VARIANTS:
+                run = runs.get((mode, variant), "missing run")
+                if isinstance(run, str):
+                    invalid_counts[variant] += 1
+                    problems.append(f"{mode} {variant}: {run}")
+        if problems:
+            lines.append(f"Block {index} INVALID")
+            lines.extend(f"  {problem}" for problem in problems)
+            continue
+        if scored == BLOCKS:
+            continue
+        scored += 1
         for mode in MODES:
             label = f"Block {index} {mode}"
-            group = {v: runs.get((mode, v), "missing run") for v in VARIANTS}
-            problems = [f"{v} {run}" for v, run in group.items() if isinstance(run, str)]
-            if problems:
-                invalid.add(mode)
-                lines.append(f"{label} INVALID ({'; '.join(problems)})")
-                continue
+            group = {v: runs[mode, v] for v in VARIANTS}
             z, m = group["Z"], group["M"]
             miss = compare(z, m)
             if mode == "4k120":
@@ -226,12 +237,19 @@ def evaluate(blocks):
                 passed[mode] += 1
                 lines.append(f"{label} PASS")
             lines.extend(block_numbers(group))
+    invalid = scored < BLOCKS
+    lines.append(f"Fully valid blocks scored {scored}/{BLOCKS} from {len(blocks)} completed blocks")
+    lines.append("Invalid runs per variant: " + ", ".join(f"{v} {n}" for v, n in invalid_counts.items()))
+    for variant, count in invalid_counts.items():
+        if count >= 2:
+            lines.append(f"WARNING: {variant} had {count} invalid runs. Validity may depend on the variant. "
+                         "Dropping these blocks could hide a problem with it.")
     for mode, count in passed.items():
-        verdict = "INVALID" if mode in invalid else ("PASS" if count >= 4 else "FAIL")
+        verdict = "INVALID" if invalid else ("PASS" if count >= 4 else "FAIL")
         lines.append(f"{mode} {verdict} {count}/{BLOCKS}")
     # Sanity uses the median paired 4K saving over all five valid blocks.
     sanity = False
-    if "4k120" in invalid:
+    if invalid:
         lines.append("4k120 CPU sanity INVALID")
     else:
         saving = statistics.median(savings)
@@ -246,14 +264,15 @@ def load_blocks(results):
     plan = json.loads((results / "plan.json").read_text())
     require(plan["kind"] == "full", "analysis requires a full-run directory")
     require((results / "pixels" / "pass.json").is_file(), "missing passing pixel preflight")
-    for index in range(1, BLOCKS + 1):
+    for index in range(1, MAX_BLOCKS + 1):
         runs = {}
         block = results / f"block-{index}"
+        if not (block / "done.json").is_file():
+            break
         for mode in MODES:
             for variant in VARIANTS:
                 try:
                     path = block / f"{mode}-{variant}"
-                    require((block / "done.json").is_file(), "block was interrupted or not run")
                     status = json.loads(path.with_suffix(".status.json").read_text())
                     require(status["valid"] is True, status.get("reason", "invalid attempt"))
                     run = json.loads(path.with_suffix(".json").read_text())

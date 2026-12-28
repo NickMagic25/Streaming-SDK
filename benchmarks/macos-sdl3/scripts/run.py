@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from analysis import BLOCKS, FRAMES, MODES, VARIANTS, WARMUP, require, validate
+from analysis import BLOCKS, FRAMES, MAX_BLOCKS, MODES, VARIANTS, WARMUP, require, validate
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = Path(os.environ.get("BENCH_WORK", ROOT / "work")).resolve()
@@ -80,8 +80,9 @@ class Monitor:
             before = self.cpu_ticks()
             time.sleep(1)
             delta = [(b - a) & 0xffffffff for a, b in zip(before, self.cpu_ticks())]
-            if 100 * (delta[0] + delta[1] + delta[3]) < 30 * sum(delta):
-                return
+            busy_ticks = delta[0] + delta[1] + delta[3]
+            if 100 * busy_ticks < 30 * sum(delta):
+                return 100 * busy_ticks / sum(delta)
         raise Stop("Mac stayed above the 30% CPU load limit for one minute")
 
 
@@ -130,17 +131,22 @@ def player_run(args, monitor, plan, path, mode, variant, frames, warmup, *, pixe
     env.update(SDL_VIDEO_DRIVER="cocoa", SDL_RENDER_SCALE_QUALITY="nearest",
                XDG_CONFIG_HOME=str(args.results / "config"))
     status_file = path.with_suffix(".status.json")
-    write_json(status_file, {"valid": False, "reason": "interrupted or still running", "command": cmd})
+    status = {"valid": False, "reason": "interrupted or still running", "command": cmd,
+              "load_average": os.getloadavg()}
+    write_json(status_file, status)
     if not args.smoke:
         try:
-            monitor.wait_idle()
+            status["idle_gate_busy_percent"] = monitor.wait_idle()
         except (Stop, subprocess.SubprocessError) as error:
-            write_json(status_file, {"valid": False, "reason": str(error), "command": cmd})
+            status.update(reason=str(error))
+            write_json(status_file, status)
             raise
     returncode = None
     reason = ""
     try:
         with directory_lock(args.display_lock, wait=300):
+            status["load_average"] = os.getloadavg()
+            write_json(status_file, status)
             monitor.check_display()
             deadline = time.monotonic() + 30 + (frames + warmup) / fps
             with path.with_suffix(".log").open("w") as log:
@@ -167,11 +173,13 @@ def player_run(args, monitor, plan, path, mode, variant, frames, warmup, *, pixe
             report = json.loads(raw.read_text())
             validate(report, variant, mode, frames, warmup, plan["library_dir"], capture=pixels)
     except DisplayBusy as error:
-        write_json(status_file, {"valid": False, "reason": str(error), "command": cmd})
+        status.update(reason=str(error))
+        write_json(status_file, status)
         raise
     except (Stop, subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError, IndexError) as error:
         reason = str(error)
-    write_json(status_file, {"valid": not reason, "reason": reason, "command": cmd, "exit": returncode})
+    status.update(valid=not reason, reason=reason, exit=returncode)
+    write_json(status_file, status)
     print(f"{path.parent.name} {mode} {variant} " + (f"INVALID {reason}" if reason else "valid"), flush=True)
     return None if reason else report
 
@@ -220,6 +228,16 @@ def pixel_preflight(args, monitor, plan):
     return True
 
 
+def block_orders(seed, count):
+    rng = random.Random(seed)
+    orders = []
+    for _ in range(count):
+        jobs = [[mode, variant] for mode in MODES for variant in VARIANTS]
+        rng.shuffle(jobs)
+        orders.append(jobs)
+    return orders
+
+
 def make_plan(args):
     clips = {}
     manifest = json.loads((WORK / "clips/manifest.json").read_text())
@@ -229,17 +247,12 @@ def make_plan(args):
         digest = sha(path)
         require(digest == entry["sha256"], f"clip checksum mismatch: {path}")
         clips[mode] = {"path": str(path), "sha256": digest}
-    rng = random.Random(args.seed)
-    orders = []
-    for _ in range(1 if args.smoke else BLOCKS):
-        jobs = [[mode, variant] for mode in MODES for variant in VARIANTS]
-        rng.shuffle(jobs)
-        orders.append(jobs)
     return {
         "kind": "smoke" if args.smoke else "full",
         "frames": 240 if args.smoke else FRAMES, "warmup": 60 if args.smoke else WARMUP,
         "player": str(args.player), "player_sha256": sha(args.player),
-        "library_dir": str(args.library_dir), "seed": args.seed, "orders": orders, "clips": clips,
+        "library_dir": str(args.library_dir), "seed": args.seed,
+        "orders": block_orders(args.seed, 1 if args.smoke else MAX_BLOCKS), "clips": clips,
     }
 
 
@@ -270,26 +283,35 @@ def execute(args):
         pixels_ok = pixel_preflight(args, monitor, plan)
         if not pixels_ok and not args.smoke:
             raise Stop("pixel preflight failed")
+        valid_needed = 1 if args.smoke else BLOCKS
+        valid_blocks = 0
         for index, jobs in enumerate(plan["orders"], 1):
             folder = args.results / f"block-{index}"
-            if (folder / "done.json").exists():
+            done = folder / "done.json"
+            complete = done.exists()
+            if complete:
+                receipt = json.loads(done.read_text())
+                require(receipt["order"] == jobs, f"block-{index} order differs from saved plan")
                 print(f"block-{index} already complete", flush=True)
-                continue
-            archive_incomplete(folder)
-            reports = {}
-            for mode, variant in jobs:
-                reports[mode, variant] = player_run(
-                    args, monitor, plan, folder / f"{mode}-{variant}", mode, variant,
-                    plan["frames"], plan["warmup"])
-                # An interrupted/locked display invalidates this whole block.
-                if not args.smoke:
-                    monitor.check_display()
-            check_block_display(folder, reports)
-            write_json(folder / "done.json", {"order": jobs})
-        if args.smoke:
-            statuses = args.results.glob("block-1/*.status.json")
-            return int(not pixels_ok or not all(json.loads(path.read_text())["valid"] for path in statuses))
-        return 0
+            else:
+                archive_incomplete(folder)
+                reports = {}
+                for mode, variant in jobs:
+                    reports[mode, variant] = player_run(
+                        args, monitor, plan, folder / f"{mode}-{variant}", mode, variant,
+                        plan["frames"], plan["warmup"])
+                check_block_display(folder, reports)
+            statuses = (json.loads((folder / f"{m}-{v}.status.json").read_text()) for m, v in jobs)
+            valid = all(status["valid"] is True for status in statuses)
+            if not complete:
+                write_json(done, {"order": jobs, "valid": valid})
+                print(f"block-{index} " + ("valid" if valid else "INVALID"), flush=True)
+            valid_blocks += int(valid)
+            if valid_blocks == valid_needed:
+                return 0 if pixels_ok else 1
+        print(f"INVALID {valid_blocks}/{valid_needed} fully valid blocks after {len(plan['orders'])} attempts",
+              flush=True)
+        return 1 if args.smoke else 2
 
 
 def main():

@@ -1,7 +1,15 @@
+import contextlib
 import copy
+import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import analysis as a
+import run as runner
 
 
 LIB = "/sdl3poc/pinned/lib"
@@ -183,7 +191,8 @@ class SectionEight(unittest.TestCase):
         blocks[0]["1440p120", "X"] = "958/960 frames never shown"
         verdict, lines = a.evaluate(blocks)
         self.assertEqual(verdict, "INVALID")
-        self.assertIn("Block 1 1440p120 INVALID (X 958/960 frames never shown)", lines)
+        self.assertIn("Block 1 INVALID", lines)
+        self.assertIn("  1440p120 X: 958/960 frames never shown", lines)
         self.assertIn("1440p120 INVALID 4/5", lines)
         self.assertIn("Overall INVALID", lines)
 
@@ -196,6 +205,112 @@ class SectionEight(unittest.TestCase):
         self.assertIn("Block 1 1440p120 FAIL", lines[0])
         self.assertIn("one vsync", lines[0])
         self.assertIn("Z 165 Hz, never shown 0", "\n".join(lines))
+
+
+class ReplacementDryRun(unittest.TestCase):
+    def dry_run(self, invalid, measure_fail=()):
+        """Drive the real runner and analysis CLI using synthetic player receipts."""
+        def fake_player(_args, _monitor, _plan, path, mode, variant, frames, warmup):
+            index = int(path.parent.name.split("-")[1])
+            reason = invalid.get((index, mode, variant), "")
+            runner.write_json(path.with_suffix(".status.json"), {
+                "valid": not reason, "reason": reason, "load_average": [1.0, 2.0, 3.0],
+            })
+            if reason:
+                path.with_suffix(".log").write_text(reason)
+                return None
+            sample = fixture(frames)
+            w, h, fps, hold = a.MODES[mode]
+            sample.update(mode=[w, h, fps], variant=variant, warmup_frames=warmup)
+            sample["pacing"]["hold_us"] = hold
+            sample["details"]["output_size"] = [3440, 1440]
+            if variant in ("F", "X"):
+                sample["columns"] = sample["columns"][:-2]
+                sample["rows"] = [row[:-2] for row in sample["rows"]]
+            if variant == "F":
+                sample["details"]["uploads"] = frames
+                sample["usage_end"]["player"]["user_ticks"] *= 3
+            if (index, mode, variant) in measure_fail:
+                for row in sample["rows"]:
+                    row[sample["columns"].index("draw_wall")] += 1_000_000
+            runner.write_json(path.with_suffix(".json"), sample)
+            return sample
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results = Path(tmp)
+            plan = {"kind": "full", "frames": a.FRAMES, "warmup": a.WARMUP, "library_dir": LIB,
+                    "orders": runner.block_orders(7, a.MAX_BLOCKS)}
+            args = SimpleNamespace(results=results, smoke=False)
+            (results / "pixels").mkdir()
+            (results / "pixels/pass.json").write_text("{}")
+            with patch.object(runner, "make_plan", return_value=plan), patch.object(runner, "Monitor"), \
+                    patch.object(runner, "pixel_preflight", return_value=True), \
+                    patch.object(runner, "player_run", side_effect=fake_player) as player, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                runner_exit = runner.execute(args)
+                calls = player.call_count
+                self.assertEqual(runner.execute(args), runner_exit)
+                self.assertEqual(player.call_count, calls, "resume repeated an already completed block")
+            blocks = sorted(results.glob("block-*"))
+            self.assertEqual(calls, len(blocks) * 8)
+            for index, block in enumerate(blocks):
+                done = json.loads((block / "done.json").read_text())
+                self.assertEqual(len(list(block.glob("*.status.json"))), 8)
+                self.assertEqual(done["order"], plan["orders"][index])
+                self.assertEqual(len({tuple(job) for job in done["order"]}), 8)
+            self.assertEqual(len({tuple(map(tuple, o)) for o in plan["orders"]}), a.MAX_BLOCKS)
+            for (index, mode, variant), reason in invalid.items():
+                self.assertEqual((results / f"block-{index}/{mode}-{variant}.log").read_text(), reason)
+            with patch("sys.argv", ["analysis.py", str(results)]), contextlib.redirect_stdout(io.StringIO()) as out:
+                analysis_exit = a.main()
+            return runner_exit, analysis_exit, len(blocks), out.getvalue()
+
+    def test_replacement_and_valid_failure(self):
+        run, report, count, out = self.dry_run(
+            {(1, "1440p120", "F"): "missing timestamps"},
+            {(2, "4k120", "Z")},
+        )
+        self.assertEqual((run, report, count), (0, 0, 6))
+        self.assertIn("Block 1 INVALID\n  1440p120 F: missing timestamps", out)
+        self.assertNotIn("Block 1 4k120 PASS", out)
+        self.assertIn("Block 2 4k120 FAIL", out)
+        self.assertIn("4k120 PASS 4/5", out)
+        self.assertIn("Block 6 4k120 PASS", out)
+
+    def test_valid_failures_do_not_trigger_replacement(self):
+        run, report, count, out = self.dry_run({}, {(1, "4k120", "Z"), (2, "4k120", "Z")})
+        self.assertEqual((run, report, count), (0, 1, 5))
+        self.assertIn("Overall FAIL", out)
+
+    def test_exhausted_budget_counts_variant_and_reports_invalid(self):
+        run, report, count, out = self.dry_run({
+            (1, "1440p120", "F"): "missing timestamps",
+            (3, "4k120", "F"): "missing timestamps again",
+            (6, "4k120", "X"): "playback fell back",
+        })
+        self.assertEqual((run, report, count), (2, 2, 7))
+        self.assertIn("Fully valid blocks scored 4/5", out)
+        self.assertIn("Invalid runs per variant: F 2, Z 0, M 0, X 1", out)
+        self.assertIn("WARNING: F had 2 invalid runs. Validity may depend on the variant.", out)
+        self.assertIn("Overall INVALID", out)
+
+    def test_player_records_load_and_keeps_the_idle_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            results = Path(tmp)
+            args = SimpleNamespace(results=results, smoke=False, display_lock=results / "display.lock")
+            monitor = unittest.mock.Mock()
+            monitor.wait_idle.return_value = 20.0
+            plan = {"player": "unused", "clips": {"1440p120": {"path": "unused"}}, "library_dir": LIB}
+            path = results / "1440p120-X"
+            with patch.object(runner.os, "getloadavg", side_effect=[(3.0, 4.0, 5.0), (6.0, 7.0, 8.0)]), \
+                    patch.object(runner.subprocess, "Popen", side_effect=OSError("synthetic launch failure")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertIsNone(runner.player_run(args, monitor, plan, path, "1440p120", "X", 960, 360))
+            monitor.wait_idle.assert_called_once()
+            status = json.loads(path.with_suffix(".status.json").read_text())
+            self.assertEqual(status["load_average"], [6.0, 7.0, 8.0])
+            self.assertEqual(status["idle_gate_busy_percent"], 20.0)
+            self.assertEqual(status["reason"], "synthetic launch failure")
 
 
 if __name__ == "__main__":
