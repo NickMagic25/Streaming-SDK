@@ -12,6 +12,8 @@ On Windows and Linux, the player runs its stock plugin policies in a shared User
 
 From the SDK root on Linux, use a current Rust toolchain, C and C++ compilers, CMake, pkg-config, Python 3, and development packages for OpenSSL, SDL 3 (3.4 or newer), OpenGL, FFmpeg (avcodec, avutil and swscale), Opus and FreeType. Install ALSA and Wayland development packages for those integrations. For native PyroWave, install Vulkan headers and a Vulkan driver, qmake6, make, patch, glslc and glslangValidator. See the [Linux CI packages](../.github/workflows/sdk.yml).
 
+SDL 3 is a runtime requirement on Linux: the SDK and its packages do not bundle it. The player needs `libSDL3.so.0`, version 3.4.0 or newer, where the dynamic loader finds it. Use the distribution's package if it is new enough. Otherwise build the pinned release with `bash scripts/build-sdl3.sh PREFIX`, add `PREFIX/lib/pkgconfig` to `PKG_CONFIG_PATH` for the build, and register `PREFIX/lib` with the loader (a file in `/etc/ld.so.conf.d`, then `ldconfig`). The package checks clear `LD_LIBRARY_PATH`, so that variable is not enough for a modular package.
+
 Linux and Windows builds embed a worker compiled offline from the runtime workspace. Fetch that workspace’s locked dependencies before the first build. Linux workers require `/usr/bin/python3`, `/usr/bin/bwrap` (Bubblewrap), libseccomp and working user namespaces.
 
 ```sh

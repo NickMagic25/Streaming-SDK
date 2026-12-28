@@ -194,6 +194,20 @@ jobs:
           "$RUNNER_TEMP/player/standalone-client" --help | grep '^Usage: standalone-client '
           python3 -B modules/test-distribution.py "$RUNNER_TEMP/player"
           python3 -B modules/test-updater.py "$RUNNER_TEMP/player/standalone-client"
+      - name: Check that the package asks the system for SDL 3
+        run: |
+          # SDL 3 is a runtime requirement, not part of the package. Without the
+          # registration CI adds, the loader must say that it is missing.
+          if find "$RUNNER_TEMP/player" -name 'libSDL*' | grep .; then
+            echo 'The package bundles SDL'
+            exit 1
+          fi
+          sudo mv /etc/ld.so.conf.d/sdl3.conf "$RUNNER_TEMP/sdl3.conf"
+          sudo ldconfig
+          LD_LIBRARY_PATH= ldd "$RUNNER_TEMP/player/streaming-runtime" > "$RUNNER_TEMP/without-sdl"
+          sudo mv "$RUNNER_TEMP/sdl3.conf" /etc/ld.so.conf.d/sdl3.conf
+          sudo ldconfig
+          grep 'libSDL3.so.0 => not found' "$RUNNER_TEMP/without-sdl"
       - name: Check that only SDL 3 is linked
         run: |
           bash scripts/check-one-sdl.sh --self-test

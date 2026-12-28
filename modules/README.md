@@ -129,7 +129,7 @@ For a linked default in a regular build, publish a [native provider](../client/i
 
 ### Linux modular packages
 
-Ordinary Cargo builds keep their load-time libraries linked. Their individual FFmpeg bridge and map contracts continue to work. A Linux distribution adds the combined host and client libraries listed above. Its bootstrap selects signed `distribution/2` transport, decode and render libraries before the client starts. Those libraries form part of the trusted runtime in both modes.
+Ordinary Cargo builds keep their load-time libraries linked. Their individual FFmpeg bridge and map contracts continue to work. A Linux distribution adds the combined host and client libraries listed above. Its bootstrap selects signed `distribution/2` transport, decode and render libraries before the client starts. Those libraries form part of the trusted runtime in both modes. SDL 3 does not: the machine that runs the package must [supply `libSDL3.so.0`](../runtime/README.md#run-without-an-application-checkout), 3.4.0 or newer.
 
 Install CMake, Python 3, SDL 3, OpenGL, FreeType, a C++ compiler and the normal codec dependencies. Linux PyroWave builds use the [bundled codec sources](../runtime/vendor/README.md) and the [native toolchain](../runtime/README.md). Build a precompiled archive with `STREAMING_SHARED=1` for modular linking, or let the client build it from source. Set `M7_PYRO_LIB_DIR` to an empty string for a standard-only package.
 
