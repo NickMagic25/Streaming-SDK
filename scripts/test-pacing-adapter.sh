@@ -4,6 +4,7 @@ set -euo pipefail
 if [[ -n ${1:-} ]]; then manager=$(realpath "$1"); fi
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
+pkg-config --print-errors --exists 'sdl3 >= 3.4.0'
 vrr=modules/client/qt-vrr/app/streaming/video/ffmpeg-renderers/pacer/vrr
 cc -std=c11 -Wall -Wextra -Werror runtime/native/tests/fixed_handoff.c -o "$scratch/handoff"
 cc -std=c11 -Wall -Wextra -Werror runtime/native/tests/presentation_timing.c -o "$scratch/timing"

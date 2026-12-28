@@ -4,7 +4,11 @@ set -euo pipefail
 prefix=${1:?Usage: build-sdl3.sh PREFIX}
 version=3.4.12
 sha256=f07b958a9ac5020fb7a44cadb957f658b2149c3c8abb4f63145fac9303249db7
-[[ ! -e "$prefix/lib/pkgconfig/sdl3.pc" ]] || exit 0
+# Keep an earlier build only if it is complete and new enough.
+if PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" PKG_CONFIG_PATH='' pkg-config --atleast-version=3.4.0 sdl3 &&
+    compgen -G "$prefix/lib/libSDL3.*" >/dev/null; then
+    exit 0
+fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 curl -fL --retry 3 -o "$scratch/sdl.tar.gz" "https://www.libsdl.org/release/SDL3-$version.tar.gz"

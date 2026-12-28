@@ -14,6 +14,7 @@ work=$(cd "$work" && pwd -P)
 package="$work/package"
 mkdir -m 700 "$work/data" "$work/empty" "$package"
 unset STREAMING_MODULES
+pkg-config --print-errors --exists 'sdl3 >= 3.4.0'
 flags="-std=c11 -Wall -Wextra -Werror -Iclient/include $(pkg-config --cflags sdl3)"
 libs=$(pkg-config --libs sdl3)
 driver=opengl

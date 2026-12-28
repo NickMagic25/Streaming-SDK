@@ -25,6 +25,7 @@ done
 dll core.video-source.pattern "$draw/pattern.c" & jobs="$jobs $!"
 # The test includes whole presenter headers and uses part of them.
 $cc $flags -Wno-unused-function "$native/tests/draw_stage_warp.c" -o "$work/draw-stage.exe" $libs & jobs="$jobs $!"
+pkg-config --print-errors --exists 'sdl3 >= 3.4.0'
 # The whole presenter, with stand-ins for SDL and FFmpeg code. Only their
 # headers are needed. On Linux borrow the system's.
 if [ "${OS:-}" = Windows_NT ]; then

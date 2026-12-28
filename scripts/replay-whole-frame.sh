@@ -15,6 +15,7 @@ for name in presentation-time commit-timing; do
     wayland-scanner client-header "$xml" "$scratch/$name-client.h"
     wayland-scanner private-code "$xml" "$scratch/$name.c"
 done
+pkg-config --print-errors --exists 'sdl3 >= 3.4.0'
 read -r -a flags <<< "$(pkg-config --cflags sdl3 wayland-client)"
 cc -O2 -Wall -Wextra -Werror -I"$scratch" "${flags[@]}" -c "$repo/runtime/native/tests/whole_frame_replay.c" -o "$scratch/adapter.o"
 cc -c "$scratch/presentation-time.c" -o "$scratch/presentation.o"

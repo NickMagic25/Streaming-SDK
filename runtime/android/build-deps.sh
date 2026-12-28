@@ -149,6 +149,7 @@ ninja -C "$builder/dav1d" -j"$jobs" install
 
 # Check the whole dependency set in one target link without running Android code.
 modules=(libavcodec libavutil libswscale sdl3 openssl freetype2 opus)
+pkg-config --print-errors --exists 'sdl3 >= 3.4.0'
 pkg-config --modversion "${modules[@]}"
 # shellcheck disable=SC2046
 "$cc" -shared -fPIC -Wl,-z,defs,-z,max-page-size=16384 -x c - \
