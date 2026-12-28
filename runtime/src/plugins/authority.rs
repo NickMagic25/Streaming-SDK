@@ -151,7 +151,7 @@ pub(super) fn active() -> Result<Command> {
 
 pub(crate) fn callbacks(slot: Slot, provider: &Provider) -> Result<Mediator> {
     let grants = active()?.callbacks(slot, provider.id(), !provider.settings.is_empty())?;
-    if provider.descriptor.contract != slot.contract()
+    if Slot::from_contract(&provider.descriptor.contract) != Some(slot)
         || !grants.allows(slot.interface(), 1, "inspect")
     {
         return Err("package provider does not match the authorized role".into());
