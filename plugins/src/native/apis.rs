@@ -131,10 +131,7 @@ impl ApiBindings {
                 entries.push(entry);
                 continue;
             }
-            let exporter = Library::open(&dep.path)?;
-            if sdl2_loaded() {
-                return Err(built_for_sdl2(&dep.source).into());
-            }
+            let exporter = Library::open_plugin(&dep.path, &dep.source)?;
             for (name, v) in &dep.provides {
                 let name = CString::new(name.as_str())?;
                 let version = CString::new(v.as_str())?;
