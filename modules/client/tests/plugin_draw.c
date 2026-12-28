@@ -6,7 +6,7 @@
 #ifdef FAIL_EFFECT
 static const M7SupportedV1 *ready;
 M7_MEDIA_EXPORT int32_t m7_support_v1(const char *contract, const M7SupportedV1 *next, uint32_t count) {
-    ready = !strcmp(contract, "video-draw/1") && count == 1 &&
+    ready = !strcmp(contract, "video-draw/2") && count == 1 &&
             !strcmp(next->id, "core.video-draw.warm") && next->context ? next : NULL;
     return ready ? 0 : -1;
 }
@@ -34,7 +34,7 @@ static int32_t fail(void *context, const M7DrawFrameV1 *frame) {
 M7_MEDIA_EXPORT const M7MediaV1 *m7_get_media_v1(void) {
     static const M7DrawMediaV1 table = {
         .base = {.version = M7_MEDIA_ABI, .size = sizeof(table), .id = "core.video-draw.fail",
-                 .contract = "video-draw/1", .capabilities = M7_DRAW_PREVIOUS,
+                 .contract = "video-draw/2", .capabilities = M7_DRAW_PREVIOUS,
                  .open = start, .close = finish},
         .effect = fail, .redraw = redraw
     };
@@ -59,7 +59,7 @@ static void check_borrow(M7PluginManager *manager, SDL_Renderer *renderer, M7Ope
 #else
     args.backend = M7_GL_ES ? M7_DRAW_GLES : M7_DRAW_OPENGL;
 #endif
-    M7PluginSession *s = m7_plugins_open(manager, "video-draw/1", &args.base);
+    M7PluginSession *s = m7_plugins_open(manager, "video-draw/2", &args.base);
     assert(s);
     int32_t front = m7_plugins_claim(s, "picture.effect", 0);
     int32_t next = m7_plugins_claim(s, "picture.effect", 1);

@@ -1,4 +1,4 @@
-//! The video-draw/1 and video-source/1 plugins of one session, for a presenter
+//! The video-draw/2 and video-source/2 plugins of one session, for a presenter
 //! that consumes DrawInputs. Knows no graphics API and never presents.
 #[cfg(sdl_presenter)]
 mod gl;
@@ -66,7 +66,7 @@ const _: () = assert!(
 const MAX_LAYERS: usize = 16; // M7_MAX_DRAWS
 const MAX_SOURCES: usize = 8; // M7_MAX_SOURCES
 
-/// The video-draw/1 and video-source/1 plugins of one session.
+/// The video-draw/2 and video-source/2 plugins of one session.
 pub(super) struct Drawing {
     draws: Plugins<VideoDraw>,
     sources: Plugins<VideoSource>,
@@ -338,7 +338,7 @@ mod tests {
 
     fn add(root: &Path, name: &str, claims: &[&str], supports: &str, build: &[&str]) {
         let mut binding = serde_json::json!({"id":format!("core.video-draw.{name}"), "name":name, "version":"1.0.0",
-            "contract":"video-draw/1", "claims":claims});
+            "contract":"video-draw/2", "claims":claims});
         if !supports.is_empty() {
             binding["supports"] = serde_json::json!({format!("core.video-draw.{supports}"):"^1"});
         }

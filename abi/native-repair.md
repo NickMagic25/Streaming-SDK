@@ -1,13 +1,13 @@
 # Presenter frame repair
 
-Use [native](native.md) on the presenter thread. The application authorizes the selected `video-repair/1` package through `native.authorize`. The provider must be enabled in its settings. Keep rendering, pacing and presentation under the application's control.
+Use [native](native.md) on the presenter thread. The application authorizes the selected `video-repair/2` package through `native.authorize`. The provider must be enabled in its settings. Keep rendering, pacing and presentation under the application's control.
 
 ## Linux Vulkan example
 
 Call `media.open` with a video layout, flags and the interval tolerance in microseconds. Flag 8 negotiates Vulkan FSR. The application owns all Vulkan resources.
 
 ```json
-{"contract":"video-repair/1","width":3840,"height":2160,"fps":60,"format":524288,"flags":9,"detail":500}
+{"contract":"video-repair/2","width":3840,"height":2160,"fps":60,"format":524288,"flags":9,"detail":500}
 ```
 
 Check the selected count, then call `media.repair.capabilities` with an empty body. It returns `backend` (`vulkan`, `sdl` or `d3d11`), `vulkan_fsr` and `deadline_swap`. A provider advertising deadline swap delegates scheduled Vulkan VRR to a whole-frame host policy when that policy is active.

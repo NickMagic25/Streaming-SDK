@@ -123,7 +123,7 @@ int main(void) {
 
     // The wrapper can supply its own target to the warm effect.
     M7SupportedV1 support = {sizeof(support), a->base.id, a->base.contract, "1.0.0", a, aa};
-    assert(!m7_support_v1("video-draw/1", &support, 1));
+    assert(!m7_support_v1("video-draw/2", &support, 1));
     const M7DrawMediaV1 *v = (const M7DrawMediaV1 *)vignette();
     void *va = v->base.open(&info.base);
     assert(va);
@@ -136,8 +136,8 @@ int main(void) {
     v->base.close(va);
 
     // Two libraries each implement both desktop input and drawing.
-    const M7DrawMediaV1 *cursor = (const M7DrawMediaV1 *)get_cursor("video-draw/1");
-    const M7DrawMediaV1 *menu = (const M7DrawMediaV1 *)get_menu("video-draw/1");
+    const M7DrawMediaV1 *cursor = (const M7DrawMediaV1 *)get_cursor("video-draw/2");
+    const M7DrawMediaV1 *menu = (const M7DrawMediaV1 *)get_menu("video-draw/2");
     const M7MediaV1 *watch = get_cursor("desktop-input/1"), *keys = get_menu("desktop-input/1");
     void *wc = watch->open(&info.base), *kc = keys->open(&info.base);
     LayerInput widgets[] = {

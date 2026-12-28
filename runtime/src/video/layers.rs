@@ -238,7 +238,7 @@ crate::plugins::builtin!(
     SdlRenderer<'_>,
     "sdl-render",
     "SDL renderer",
-    "video-render/1"
+    "video-render/2"
 );
 
 impl Renderer for SdlRenderer<'_> {

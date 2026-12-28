@@ -109,7 +109,7 @@ mod tests {
             if name == "panel" {
                 fs::write(
                     root.join(binding),
-                    r#"{"id":"core.video-draw.panel","contract":"video-draw/1","name":"Panel"}"#,
+                    r#"{"id":"core.video-draw.panel","contract":"video-draw/2","name":"Panel"}"#,
                 )?;
             } else {
                 fs::copy(

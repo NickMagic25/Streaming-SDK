@@ -219,9 +219,57 @@ pub struct Extensions {
     pub battery: Option<BatteryFn>,
 }
 
+pub(crate) fn built_for_sdl2(id: &str) -> String {
+    format!("plugin {id}: built for SDL 2, this player needs SDL 3")
+}
+
+/// Two SDLs in one process fight over the same windows and symbols. Checked
+/// after a plugin loads, since its contract does not show what it links.
+pub(crate) fn sdl2_loaded() -> bool {
+    #[cfg(target_vendor = "apple")]
+    unsafe extern "C" {
+        fn _dyld_image_count() -> u32;
+        fn _dyld_get_image_name(index: u32) -> *const c_char;
+    }
+    #[cfg(target_vendor = "apple")]
+    // A bare name does not find an image that was loaded from another folder.
+    // SAFETY: dyld returns NULL for an index that is gone, or a C string.
+    return unsafe {
+        (0.._dyld_image_count()).any(|i| {
+            let name = _dyld_get_image_name(i);
+            !name.is_null()
+                && Path::new(&*CStr::from_ptr(name).to_string_lossy())
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name == "SDL2" || name.starts_with("libSDL2-") || name == "libSDL2.dylib"
+                    })
+        })
+    };
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    // SAFETY: RTLD_NOLOAD never loads. A hit takes a reference to give back.
+    return [c"libSDL2-2.0.so.0", c"libSDL2.so"]
+        .iter()
+        .any(|name| unsafe {
+            let library = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+            !library.is_null() && libc::dlclose(library) == 0
+        });
+    #[cfg(windows)]
+    // SAFETY: a static name; no reference is taken.
+    return !unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"SDL2.dll".as_ptr().cast())
+    }
+    .is_null();
+}
+
 struct Library(NonNull<c_void>);
 impl Library {
-    fn load(path: &Path, slot: Slot, contract: &str) -> Result<(Self, Table, Extensions)> {
+    fn load(
+        path: &Path,
+        slot: Slot,
+        id: &str,
+        contract: &str,
+    ) -> Result<(Self, Table, Extensions)> {
         if !path.is_absolute() {
             return Err("media provider path must be absolute".into());
         }
@@ -263,6 +311,9 @@ impl Library {
             let (get, by_contract, support) = (entry(symbol), entry(shared), entry(supports));
             (lib, get, by_contract, support)
         };
+        if sdl2_loaded() {
+            return Err(built_for_sdl2(id).into());
+        }
         if get.is_null() && by_contract.is_null() {
             return Err("missing m7_get_media_v1".into());
         }
@@ -417,8 +468,9 @@ impl Module {
                 unsafe { Library::validate(slot, get(), ptr::null_mut(), None, feedback)? };
             (None, api, extensions)
         } else {
-            let (lib, api, extensions) = Library::load(provider.path(), slot, &d.contract)
-                .map_err(|e| format!("cannot load {} ({}): {e}", d.id, d.contract))?;
+            let (lib, api, extensions) =
+                Library::load(provider.path(), slot, &d.id, &d.contract)
+                    .map_err(|e| format!("cannot load {} ({}): {e}", d.id, d.contract))?;
             (Some(lib), api, extensions)
         };
         // SAFETY: provider identity strings must be static NUL-terminated UTF-8.
@@ -728,7 +780,7 @@ impl Module {
         }
         let lends = matches!(
             self.contract.as_str(),
-            "video-repair/1" | "video-draw/1" | "video-source/1"
+            "video-repair/2" | "video-draw/2" | "video-source/2"
         );
         info.base.base.size = if !info.owner.is_null() {
             size_of::<OwnerOpen>()

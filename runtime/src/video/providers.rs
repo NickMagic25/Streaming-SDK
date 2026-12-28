@@ -84,7 +84,7 @@ impl Providers {
             crate::incident::warn(
                 "video.draw.load",
                 "Draw plugins unavailable",
-                "video-draw/1 requires a built-in DXGI, OpenGL or Vulkan presenter",
+                "video-draw/2 requires a built-in DXGI, OpenGL or Vulkan presenter",
                 "Continuing with the plain picture",
             );
         }
@@ -197,7 +197,7 @@ impl Renderer for PackageRenderer {
     }
 
     fn submit(&mut self, frame: &Frame, id: u64, _: Option<&mut Oracle>) -> Result<Submission> {
-        // video-render/1 only exposes handoff. Never infer display timing
+        // video-render/2 only exposes handoff. Never infer display timing
         // or renderer preparation time from a successful callback.
         if let Some(sample) = &mut self.trace_sample {
             *sample = frame.trace_sample(id);

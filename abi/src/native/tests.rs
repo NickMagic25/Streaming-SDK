@@ -21,7 +21,7 @@ fn controls_require_authorization_and_reject_pointers() {
     assert_eq!(n.call("selected", br#""video-filter/1""#).unwrap(), b"0");
     let mut n = endpoint(package.path(), data.path(), true);
     assert!(
-        n.call("media.open", br#"{"contract":"video-render/1","window":1}"#)
+        n.call("media.open", br#"{"contract":"video-render/2","window":1}"#)
             .is_err()
     );
     assert_eq!(n.call("media.open", FILTER).unwrap(), b"0");
@@ -307,7 +307,7 @@ fn viewport_and_source_keep_device_until_close() {
     let cfg = |contract: &str| {
         json(obj!({"contract":contract,"width":1280,"height":720,"fps":60,"format":1,"device":"gpu","detail":2})).unwrap()
     };
-    assert!(n.call("media.open", &cfg("video-draw/1")).is_err());
+    assert!(n.call("media.open", &cfg("video-draw/2")).is_err());
     with_test_resource(
         "gpu",
         "draw.opengl.device",
@@ -315,7 +315,7 @@ fn viewport_and_source_keep_device_until_close() {
         0,
         token.clone(),
         || {
-            assert_eq!(n.call("media.open", &cfg("video-draw/1")).unwrap(), b"1");
+            assert_eq!(n.call("media.open", &cfg("video-draw/2")).unwrap(), b"1");
         },
     );
     assert!(Arc::strong_count(&token) > 1);
@@ -332,7 +332,7 @@ fn viewport_and_source_keep_device_until_close() {
         0,
         token.clone(),
         || {
-            assert_eq!(n.call("media.open", &cfg("video-source/1")).unwrap(), b"1");
+            assert_eq!(n.call("media.open", &cfg("video-source/2")).unwrap(), b"1");
         },
     );
     let data = n.call("media.source", b"[0,1000]").unwrap();
@@ -353,11 +353,11 @@ fn packaged_renderer_lends_window_but_never_owner() {
         "abi/src/native/renderer.c",
         "core.video-render.test.so",
     );
-    std::fs::write(root.join("video-render.json"),br#"{"id":"core.video-render.test","contract":"video-render/1","name":"Test","version":"1.0.0"}"#).unwrap();
+    std::fs::write(root.join("video-render.json"),br#"{"id":"core.video-render.test","contract":"video-render/2","name":"Test","version":"1.0.0"}"#).unwrap();
     let mut n = test_endpoint(root, data.path());
     let mut window = 0u32;
     let mut owner = 123u32;
-    let config=br#"{"contract":"video-render/1","window":"w","owner":"o","width":2,"height":2,"format":1,"fps":60}"#;
+    let config=br#"{"contract":"video-render/2","window":"w","owner":"o","width":2,"height":2,"format":1,"fps":60}"#;
     with_test_resource(
         "w",
         "video.window",
@@ -384,14 +384,14 @@ fn packaged_renderer_lends_window_but_never_owner() {
                         b"false"
                     );
                     n.call("media.close", &[]).unwrap();
-                    n.call("factory.prepare", br#""video-render/1""#).unwrap();
+                    n.call("factory.prepare", br#""video-render/2""#).unwrap();
                     let details = n.call("factory.module", &[]).unwrap();
                     assert_eq!(
                         parse::<serde_json::Value>(&details).unwrap()["id"],
                         "core.video-render.test"
                     );
                     assert!(n.call("factory.open", config).is_err());
-                    let cfg=br#"{"contract":"video-render/1","window":"w","width":2,"height":2,"format":1,"fps":60}"#;
+                    let cfg=br#"{"contract":"video-render/2","window":"w","width":2,"height":2,"format":1,"fps":60}"#;
                     n.call("factory.open", cfg).unwrap();
                     n.call("instance.check", b"[0,0]").unwrap();
                     n.call("factory.close", &[]).unwrap();
@@ -636,7 +636,7 @@ fn empty_compositor_works_without_renderer() {
     let data = tempfile::tempdir().unwrap();
     let mut n = endpoint(package.path(), data.path(), true);
     let config =
-        br#"{"video":{"contract":"video-draw/1","width":128,"height":64,"format":1,"fps":60}}"#;
+        br#"{"video":{"contract":"video-draw/2","width":128,"height":64,"format":1,"fps":60}}"#;
     let unavailable = if cfg!(windows) {
         "draw.sdl"
     } else {
@@ -749,7 +749,7 @@ fn offscreen_compositor() {
             0,
             (),
             || {
-                n.call("draw.open",br#"{"video":{"contract":"video-draw/1","width":128,"height":64,"format":1,"fps":60},"renderer":"display"}"#).unwrap();
+                n.call("draw.open",br#"{"video":{"contract":"video-draw/2","width":128,"height":64,"format":1,"fps":60},"renderer":"display"}"#).unwrap();
             },
         );
         assert_eq!(n.call("draw.count", &[]).unwrap(), b"1");

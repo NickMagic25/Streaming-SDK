@@ -233,6 +233,9 @@ mod loader {
                 paths,
                 off: 0,
             };
+            if crate::native::sdl2_loaded() {
+                return Err(crate::native::built_for_sdl2(&plugin.ids.join(", ")).into());
+            }
             plugin.check(&problem);
             Ok(plugin)
         }

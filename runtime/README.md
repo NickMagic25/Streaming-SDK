@@ -117,7 +117,7 @@ The built-in player handles H.264, HEVC and AV1 when enabled in FFmpeg. `--decod
 | macOS | VideoToolbox is available for compatible streams. The SDL compositor uses an OpenGL 2.1 context for drawing. |
 | Android | MediaCodec decoding needs an attached JVM and a supported device. Draw plugins use OpenGL ES 3.0. The application owns its activity and permissions. |
 
-SDL's built-in texture accepts 8-bit 4:2:0. Linux builds with Vulkan preserve 10-bit and 4:4:4 through filtering and upload. They can output HDR10 on compatible surfaces or tone map PQ to SDR. Other SDL builds need a compatible `video-render/1` provider for these formats. The GPU API and package platform must match the target. The SDK does not relabel signed packages for another OS.
+SDL's built-in texture accepts 8-bit 4:2:0. Linux builds with Vulkan preserve 10-bit and 4:4:4 through filtering and upload. They can output HDR10 on compatible surfaces or tone map PQ to SDR. Other SDL builds need a compatible `video-render/2` provider for these formats. The GPU API and package platform must match the target. The SDK does not relabel signed packages for another OS.
 
 | Capability | Linux behavior |
 | --- | --- |

@@ -1079,7 +1079,7 @@ pub struct OutputConfig {
     pub decoder: DecoderPolicy,
 }
 impl OutputConfig {
-    // video-render/1 only accepts an overlay toggle. Its ABI provides no
+    // video-render/2 only accepts an overlay toggle. Its ABI provides no
     // layout or timing callbacks. Reject requested exports before opening it.
     fn check_package_stats(&self) -> Result<()> {
         let default_layout = tsuki_sdk::timing_feed::StatsLayout::default();
@@ -1151,9 +1151,9 @@ pub fn with_output<T>(
     #[cfg(sdl_presenter)]
     if !vulkan && providers.renderer.is_none() && planar {
         return Err(if cfg!(target_os = "linux") {
-            "The built-in SDL renderer supports 8-bit YUV 4:2:0. For 10-bit or 4:4:4 use the SDK Vulkan build or a compatible video-render/1 provider."
+            "The built-in SDL renderer supports 8-bit YUV 4:2:0. For 10-bit or 4:4:4 use the SDK Vulkan build or a compatible video-render/2 provider."
         } else {
-            "The built-in SDL renderer supports 8-bit YUV 4:2:0. For 10-bit or 4:4:4 install a compatible video-render/1 provider."
+            "The built-in SDL renderer supports 8-bit YUV 4:2:0. For 10-bit or 4:4:4 install a compatible video-render/2 provider."
         }.into());
     }
     let mut startup = DisplayStartup::watch(signal)?;
@@ -1343,7 +1343,7 @@ fn check_android_display(fixture: bool, driver: Option<&str>, has_jvm: bool) -> 
     Err("Android video requires an SDLActivity with an attached JVM. For headless fixtures set SDL_VIDEODRIVER=dummy.".into())
 }
 
-// Both the built-in renderer and video-render/1 must have an interactive
+// Both the built-in renderer and video-render/2 must have an interactive
 // SDL display for live playback. Offscreen drivers are useful for fixtures.
 fn require_display(fixture: bool, driver: &str) -> Result<()> {
     if fixture || matches!(driver, "wayland" | "x11" | "windows" | "cocoa" | "android") {

@@ -117,7 +117,7 @@ pub(super) struct Dxgi {
     direct_shown: bool,
     sample: crate::diagnostics::Sample,
 }
-crate::plugins::builtin!(Dxgi, "dxgi-render", "DirectX renderer", "video-render/1");
+crate::plugins::builtin!(Dxgi, "dxgi-render", "DirectX renderer", "video-render/2");
 
 impl Dxgi {
     pub fn open(

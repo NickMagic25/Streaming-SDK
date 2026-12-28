@@ -1,4 +1,4 @@
-//! SDL and Vulkan video-repair/1 host. The plugin draws into SDL's current framebuffer
+//! SDL and Vulkan video-repair/2 host. The plugin draws into SDL's current framebuffer
 //! or supplies a motion phase for the Vulkan presenter.
 //! Only this presenter waits and swaps. Targets are monotonic, never scanout data.
 use super::*;
@@ -36,7 +36,7 @@ struct Request {
 }
 
 // Size-checked M7WaylandRepairFrameV1 extension. The base remains usable
-// by an older video-repair/1 provider.
+// by an older video-repair/2 provider.
 #[repr(C)]
 struct WaylandRequest {
     base: Request,

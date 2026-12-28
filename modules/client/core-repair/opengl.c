@@ -326,7 +326,7 @@ static int32_t repair(void *context, const M7RepairFrameV1 *f, uint32_t *rtp) {
 M7_MEDIA_EXPORT const M7MediaV1 *m7_get_media_v1(void) {
   static const M7RepairMediaV1 api = {
     .base = {.version=M7_MEDIA_ABI, .size=sizeof(api), .id="core.video-repair.fsr3",
-             .contract="video-repair/1", .capabilities=M7_REPAIR_VULKAN_FSR | M7_REPAIR_DEADLINE_SWAP,
+             .contract="video-repair/2", .capabilities=M7_REPAIR_VULKAN_FSR | M7_REPAIR_DEADLINE_SWAP,
              .open=open_repair, .close=close_repair, .reset=reset},
     .repair=repair
   };
