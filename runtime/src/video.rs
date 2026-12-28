@@ -1678,6 +1678,10 @@ fn open_sdl() -> Result<sdl3::Sdl> {
         "x11,wayland",
         &sdl3::hint::Hint::Default,
     );
+    // SDL reads its name while it starts. An embedding application sets its own.
+    if crate::CLI.load(Ordering::Relaxed) {
+        sdl3::hint::set("SDL_APP_NAME", crate::application().name);
+    }
     Ok(sdl3::init()?)
 }
 
