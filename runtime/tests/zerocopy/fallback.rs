@@ -2,6 +2,8 @@
 //! does not take must play through the copy path, or end with exit 3 when
 //! zero-copy is required.
 //!
+//! A plugin filter and a colour change part way force the copy path too.
+//!
 //! ZEROCOPY_CLIPS names a directory holding the 1440p120-8 and 1440p120-10
 //! length-prefixed HEVC clips. Without it the test is skipped.
 
@@ -15,6 +17,8 @@ use std::{
 /// Set in the child, which runs the player's command line.
 pub const PLAY: &str = "ZEROCOPY_TEST_PLAY";
 const FRAMES: usize = 90;
+/// The clips have a key frame each second, where a new SPS can take over.
+const SWITCH: usize = 120;
 
 pub fn child() -> ExitCode {
     let data = PathBuf::from(env::var_os(PLAY).expect("child directory"));
@@ -31,12 +35,12 @@ pub fn child() -> ExitCode {
     }
 }
 
-/// The first `FRAMES` access units.
-fn units(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+/// The first `count` access units.
+fn units(path: &Path, count: usize) -> Result<Vec<Vec<u8>>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut at = 0;
     let mut units = Vec::new();
-    while units.len() < FRAMES && at + 4 <= bytes.len() {
+    while units.len() < count && at + 4 <= bytes.len() {
         let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         let unit = bytes.get(at + 4..at + 4 + len).ok_or("truncated clip")?;
         units.push(unit.to_vec());
@@ -226,12 +230,24 @@ fn play_mode(
     zero_copy: &str,
     mode: &str,
 ) -> Result<Run, String> {
+    play_with(dir, clip, profile, zero_copy, mode, &[])
+}
+
+fn play_with(
+    dir: &Path,
+    clip: &Path,
+    profile: &str,
+    zero_copy: &str,
+    mode: &str,
+    flags: &[&str],
+) -> Result<Run, String> {
     let out = Command::new(env::current_exe().map_err(|e| e.to_string())?)
         .arg("video-fixture")
         .arg(clip)
         .arg(format!("--mode={mode}"))
         .arg("--decoder=hardware")
         .arg(format!("--profile={profile}"))
+        .args(flags)
         .env(PLAY, dir)
         .env("STREAMING_SDL_ZEROCOPY", zero_copy)
         .output()
@@ -282,8 +298,8 @@ pub fn fallback() -> Outcome {
         return Err(format!("{SKIP}set ZEROCOPY_CLIPS to the clip directory"));
     };
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let eight = units(&clips.join("1440p120-8.h265au"))?;
-    let ten = units(&clips.join("1440p120-10.h265au"))?;
+    let eight = units(&clips.join("1440p120-8.h265au"), FRAMES)?;
+    let ten = units(&clips.join("1440p120-10.h265au"), FRAMES)?;
     let rewrite = |how: fn(&[u8]) -> Result<Vec<u8>, String>| {
         let mut changed = 0;
         let units = eight
@@ -339,6 +355,55 @@ pub fn fallback() -> Outcome {
     detail.push(required(
         "bt2020",
         &play(dir.path(), &wide_path, "hevc", "require")?,
+    )?);
+
+    // A switch to BT.2020 part way: direct up to the key frame, copied after.
+    let mut switching = units(&clips.join("1440p120-8.h265au"), SWITCH + FRAMES)?;
+    let mut changed = 0;
+    for unit in &mut switching[SWITCH..] {
+        let (wide, n) = edit(unit, wide_sps)?;
+        *unit = wide;
+        changed += n;
+    }
+    if changed == 0 {
+        return Err("found no SPS at the switch".into());
+    }
+    let switch_path = dir.path().join("switch");
+    write(&switch_path, &switching)?;
+    let run = play(dir.path(), &switch_path, "hevc", "1")?;
+    let lines = run.lines("[zerocopy] fallback ");
+    let (drawn, copies) = (run.closed("drawn"), run.closed("fallback"));
+    if run.code != Some(0)
+        || lines.len() != 1
+        || !lines[0].contains("reason=metadata")
+        || drawn != Some(SWITCH as u64)
+        || copies != Some(FRAMES as u64)
+        || run.closed("live") != Some(0)
+    {
+        return Err(format!(
+            "switch: exit {:?}, want {SWITCH} drawn then {FRAMES} copied: {lines:?} {}",
+            run.code,
+            run.tail()
+        ));
+    }
+    detail.push(format!("switch=direct({SWITCH})+copied({FRAMES})"));
+    detail.push(required(
+        "switch",
+        &play(dir.path(), &switch_path, "hevc", "require")?,
+    )?);
+
+    // A filter reads the pictures' planes, so every one of them is copied.
+    let mode = "2560x1440x120";
+    let flags = ["--grayscale"];
+    let run = play_with(dir.path(), &plain_path, "hevc", "1", mode, &flags)?;
+    let copy = copied("filter", &run, &["setup"])?;
+    if run.closed("imported") != Some(0) || run.closed("fallback") != Some(FRAMES as u64) {
+        return Err(format!("filter: {}", run.tail()));
+    }
+    detail.push(copy);
+    detail.push(required(
+        "filter",
+        &play_with(dir.path(), &plain_path, "hevc", "require", mode, &flags)?,
     )?);
 
     // VideoToolbox applies the cropping itself, so the decoder sees a smaller

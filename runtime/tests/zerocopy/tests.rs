@@ -267,7 +267,11 @@ pub fn stress() -> Outcome {
     const BATCH: usize = 4;
     const DW: usize = 640;
     const DH: usize = 360;
-    let frames: usize = 10_000;
+    // The validation pass runs a shorter one.
+    let frames: usize = env::var("ZEROCOPY_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
     let screen = Screen::open(DW as i32, DH as i32)?;
     let surface = Surface::open(&screen, W, H, false)?;
     let layer = unsafe { SDL_GetRenderMetalLayer(screen.renderer) };
@@ -1244,11 +1248,25 @@ pub fn leaks() -> Outcome {
     ))
 }
 
+const VALIDATED: [&str; 10] = [
+    "colour",
+    "stress",
+    "lease-order",
+    "faults",
+    "hud",
+    "resize",
+    "occluded",
+    "flush",
+    "dropped",
+    "intermittent",
+];
+
 pub fn validation() -> Outcome {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let out = Command::new(exe)
-        .args(["colour", "lease-order", "faults", "hud", "flush", "resize"])
+        .args(VALIDATED)
         .env("MTL_DEBUG_LAYER", "1")
+        .env("ZEROCOPY_FRAMES", "1000")
         .output()
         .map_err(|e| format!("run under validation: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1284,5 +1302,8 @@ pub fn validation() -> Outcome {
             failed.join(" / ")
         ));
     }
-    Ok("no validation output (colour lease-order faults hud flush resize)".into())
+    Ok(format!(
+        "no validation output ({}, stress 1000 frames)",
+        VALIDATED.join(" ")
+    ))
 }
