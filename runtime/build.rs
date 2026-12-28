@@ -84,7 +84,9 @@ fn main() {
         .file("native/session_clock.c")
         .file("native/transport.c")
         .file("native/wayland_feedback.c");
+    println!("cargo:rustc-check-cfg=cfg(linked_decoder)");
     if shared_transport.is_none() {
+        println!("cargo:rustc-cfg=linked_decoder");
         bridge.file("../modules/client/decoder.c");
     }
     // Zero-copy pictures need the linked decoder. Objective-C with ARC stays

@@ -76,6 +76,7 @@ typedef struct {
 #endif
   int width, height;
   enum AVPixelFormat hw, pixels;
+  int matrix, full_range; // of the last exported planes, matrix as in H.273
   struct SwsContext *convert;
   AVCodecContext *codec;
   AVPacket *packet;
@@ -632,6 +633,10 @@ static int receive_common(Decoder *decoder, uint8_t *out, int out_len,
   } else {
     result = export_frame(decoder, frame, out, out_len);
   }
+  // swscale has made the deprecated full-range formats limited.
+  decoder->matrix = frame->colorspace;
+  decoder->full_range = frame->color_range == AVCOL_RANGE_JPEG &&
+      frame->format != AV_PIX_FMT_YUVJ420P && frame->format != AV_PIX_FMT_YUVJ444P;
   av_frame_unref(frame);
   if (hardware) {
     ++decoder->released;
@@ -662,6 +667,12 @@ int ml_decoder_receive_direct(void *handle, uint8_t *out, int out_len, void *met
   return receive_common(handle, out, out_len, meta, import ? &offer : NULL);
 }
 #endif
+
+void ml_decoder_colour(const void *handle, int32_t *matrix, int32_t *full_range) {
+  const Decoder *decoder = handle;
+  *matrix = decoder->matrix;
+  *full_range = decoder->full_range;
+}
 
 void ml_decoder_surface_counts(const Decoder *decoder, uint64_t *acquired,
                                uint64_t *released) {

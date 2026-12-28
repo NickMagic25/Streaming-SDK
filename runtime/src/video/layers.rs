@@ -1,5 +1,6 @@
 //! Session-local video layers. No plugin owns transport or pairing state.
 use super::*;
+use sdl3::{render::TextureCreator, video::WindowContext};
 
 pub(super) trait PostProcess {
     fn apply(&mut self, frame: &mut Frame) -> Result<()>;
@@ -153,6 +154,8 @@ pub(super) trait Renderer {
     fn expose(&mut self) {}
     #[cfg(sdl_surface)]
     fn device_lost(&mut self) {}
+    /// Of the pictures that follow.
+    fn set_colour(&mut self, _: SDL_Colorspace) {}
     fn check_next_upload(&mut self) {}
     fn decoder_output(&mut self, _: &FrameMeta) -> u64 {
         0
@@ -230,7 +233,10 @@ pub(super) struct SdlRenderer<'a> {
     #[cfg(sdl_surface)]
     pub(super) direct: Option<surface::Direct>,
     pub(super) canvas: &'a mut Canvas<Window>,
+    pub(super) creator: &'a TextureCreator<WindowContext>,
     pub(super) texture: Texture<'a>,
+    pub(super) colour: SDL_Colorspace,
+    pub(super) texture_colour: SDL_Colorspace,
     pub(super) feedback: Option<WaylandFeedback>,
 }
 #[cfg(not(windows))]
@@ -242,6 +248,9 @@ crate::plugins::builtin!(
 );
 
 impl Renderer for SdlRenderer<'_> {
+    fn set_colour(&mut self, colour: SDL_Colorspace) {
+        self.colour = colour;
+    }
     #[cfg(sdl_surface)]
     fn direct(&self) -> Option<&surface::Direct> {
         self.direct.as_ref()
@@ -378,6 +387,10 @@ impl Renderer for SdlRenderer<'_> {
             #[cfg(sdl_surface)]
             if let Some(direct) = &self.direct {
                 direct.reset();
+            }
+            if self.colour != self.texture_colour {
+                self.texture = picture_texture(self.creator, frame.3, self.colour)?;
+                self.texture_colour = self.colour;
             }
             self.texture
                 .update(None, &frame.0, frame.3.width as usize)?;

@@ -51,6 +51,7 @@ pub(crate) const CORE_MODULES: &[crate::plugins::Descriptor] = &[
 ];
 use crate::{control::Result, rgb_oracle::Oracle};
 use layers::{Grayscale, PostProcess, Renderer, SdlRenderer};
+use sdl3::sys::pixels::{SDL_COLORSPACE_BT709_LIMITED, SDL_Colorspace};
 use sdl3::{
     event::{Event, WindowEvent},
     keyboard::{Keycode, Mod},
@@ -111,6 +112,8 @@ unsafe extern "C" {
         width: u32,
         height: u32,
     ) -> *mut c_void;
+    #[cfg(linked_decoder)]
+    fn ml_decoder_colour(decoder: *const c_void, matrix: *mut i32, full_range: *mut i32);
     fn ml_decoder_surface_counts(decoder: *const c_void, acquired: *mut u64, released: *mut u64);
     fn ml_decoder_close(decoder: *mut c_void);
     fn ml_decoder_reset(decoder: *mut c_void);
@@ -462,6 +465,11 @@ const LINKED: DecodeApi = DecodeApi {
     close: ml_decoder_close,
     reset: ml_decoder_reset,
     counts: ml_decoder_surface_counts,
+    #[cfg(linked_decoder)]
+    colour: Some(ml_decoder_colour),
+    // A package's decoder can be older than this executable.
+    #[cfg(not(linked_decoder))]
+    colour: None,
     failure: ml_decoder_last_failure,
     send: ml_decoder_send,
     receive: ml_decoder_receive,
@@ -695,6 +703,59 @@ impl Decoder {
             self.mode,
             0,
             None,
+        )
+    }
+
+    /// Of the last picture's planes. BT.709 limited range unless it says more.
+    fn colour(&self) -> SDL_Colorspace {
+        let (mut matrix, mut full) = (0, 0);
+        if let DecoderHandle::Linked(native, api) = self.handle {
+            #[cfg(not(linked_decoder))]
+            // SAFETY: the decoder is loaded with the process. The symbol has
+            // this one signature wherever it exists.
+            let linked = unsafe {
+                std::mem::transmute::<*mut c_void, Option<streaming_decode::Colour>>(libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    c"ml_decoder_colour".as_ptr(),
+                ))
+            };
+            #[cfg(linked_decoder)]
+            let linked = None;
+            if let Some(colour) = api.colour.or(linked) {
+                // SAFETY: this thread owns the valid decoder and both results.
+                unsafe { colour(native.as_ptr(), &mut matrix, &mut full) };
+            }
+        }
+        use sdl3::sys::pixels::*;
+        // SDL's own BT.2020 constants imply PQ.
+        let (primaries, transfer, matrix) = match matrix {
+            5 | 6 => (
+                SDL_COLOR_PRIMARIES_BT601,
+                SDL_TRANSFER_CHARACTERISTICS_BT601,
+                SDL_MATRIX_COEFFICIENTS_BT601,
+            ),
+            9 | 10 => (
+                SDL_COLOR_PRIMARIES_BT2020,
+                SDL_TRANSFER_CHARACTERISTICS_BT709,
+                SDL_MATRIX_COEFFICIENTS_BT2020_NCL,
+            ),
+            _ => (
+                SDL_COLOR_PRIMARIES_BT709,
+                SDL_TRANSFER_CHARACTERISTICS_BT709,
+                SDL_MATRIX_COEFFICIENTS_BT709,
+            ),
+        };
+        SDL_DEFINE_COLORSPACE(
+            SDL_COLOR_TYPE_YCBCR,
+            if full != 0 {
+                SDL_COLOR_RANGE_FULL
+            } else {
+                SDL_COLOR_RANGE_LIMITED
+            },
+            primaries,
+            transfer,
+            matrix,
+            SDL_CHROMA_LOCATION_LEFT,
         )
     }
 
@@ -1575,7 +1636,7 @@ impl Output {
 
     fn playback<T>(&mut self, run: impl FnOnce(&mut Playback<'_>) -> Result<T>) -> Result<T> {
         let creator = self.canvas.texture_creator();
-        let texture = picture_texture(&creator, self.decoder.mode)?;
+        let texture = picture_texture(&creator, self.decoder.mode, SDL_COLORSPACE_BT709_LIMITED)?;
         #[cfg(sdl_surface)]
         let direct = self.surface.open(
             &self.canvas,
@@ -1603,7 +1664,10 @@ impl Output {
             #[cfg(sdl_surface)]
             direct,
             canvas: &mut self.canvas,
+            creator: &creator,
             texture,
+            colour: SDL_COLORSPACE_BT709_LIMITED,
+            texture_colour: SDL_COLORSPACE_BT709_LIMITED,
             #[cfg(sdl_presenter)]
             feedback,
             #[cfg(not(sdl_presenter))]
@@ -1619,10 +1683,11 @@ impl Output {
         ))
     }
 }
-/// The planes are BT.709 limited range at any size. SDL 3 would guess BT.601.
+/// A texture keeps its colourspace, which SDL 3 would guess from the size.
 fn picture_texture<T>(
     creator: &sdl3::render::TextureCreator<T>,
     mode: Mode,
+    colour: SDL_Colorspace,
 ) -> Result<Texture<'_>> {
     use sdl3::{render::ScaleMode, sys};
     // SAFETY: the renderer outlives its creator and the new texture.
@@ -1647,7 +1712,7 @@ fn picture_texture<T>(
             ),
             (
                 sys::render::SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
-                i64::from(sys::pixels::SDL_COLORSPACE_BT709_LIMITED.0),
+                i64::from(colour.0),
             ),
         ] {
             sys::properties::SDL_SetNumberProperty(props, name, value);
@@ -2181,6 +2246,7 @@ impl Playback<'_> {
             match received {
                 Ok(DecodeOutput::Frame) => {
                     frame.4 = self.renderer.decoder_output(&frame.1);
+                    self.renderer.set_colour(self.decoder.colour());
                 }
                 Ok(DecodeOutput::Empty) => {
                     self.frames.push(frame);
