@@ -197,9 +197,25 @@ def block_numbers(group):
     return lines
 
 
+def zero_copy_loss(reason):
+    """How an invalid Z run counts. Replacing its block must not erase it."""
+    # The display or window was not usable, whatever the player did.
+    if reason.startswith(("main display is asleep", "display is locked", "player user does not own",
+                          "display geometry changed", "display refresh", "window hidden")):
+        return None
+    # Late or missing pictures may come from the Mac, so one is tolerated, as in a scored block.
+    if "never shown" in reason or reason.startswith(("scored elapsed time", "on-screen cadence", "only ",
+                                                       "missing on-screen timestamp")):
+        return "miss"
+    # A crash, fallback, leak, wrong output or missing file.
+    return "failure"
+
+
 def evaluate(blocks):
     passed = {mode: 0 for mode in MODES}
     invalid_counts = dict.fromkeys(VARIANTS, 0)
+    lost = {mode: 0 for mode in MODES}
+    broken = False
     scored = 0
     savings = []
     lines = []
@@ -211,6 +227,9 @@ def evaluate(blocks):
                 if isinstance(run, str):
                     invalid_counts[variant] += 1
                     problems.append(f"{mode} {variant}: {run}")
+                    loss = zero_copy_loss(run) if variant == "Z" else None
+                    lost[mode] += loss is not None
+                    broken |= loss == "failure"
         if problems:
             lines.append(f"Block {index} INVALID")
             lines.extend(f"  {problem}" for problem in problems)
@@ -244,9 +263,14 @@ def evaluate(blocks):
         if count >= 2:
             lines.append(f"WARNING: {variant} had {count} invalid runs. Validity may depend on the variant. "
                          "Dropping these blocks could hide a problem with it.")
+    if broken:
+        lines.append("Z failed outright in an invalid run. No replacement block can make up for that.")
+    # At least four of five passes means at most one miss, wherever it happened.
+    enough = {mode: count - lost[mode] >= 4 for mode, count in passed.items()}
     for mode, count in passed.items():
-        verdict = "INVALID" if invalid else ("PASS" if count >= 4 else "FAIL")
-        lines.append(f"{mode} {verdict} {count}/{BLOCKS}")
+        verdict = "INVALID" if invalid else ("PASS" if enough[mode] else "FAIL")
+        note = f", {lost[mode]} more missed in invalid blocks" if lost[mode] else ""
+        lines.append(f"{mode} {verdict} {count}/{BLOCKS}{note}")
     # Sanity uses the median paired 4K saving over all five valid blocks.
     sanity = False
     if invalid:
@@ -255,7 +279,7 @@ def evaluate(blocks):
         saving = statistics.median(savings)
         sanity = not exceeds(0.10, saving)
         lines.append(f"4k120 CPU sanity {'PASS' if sanity else 'FAIL'} {saving:.3f} cores saved (minimum 0.10)")
-    verdict = "INVALID" if invalid else ("PASS" if all(n >= 4 for n in passed.values()) and sanity else "FAIL")
+    verdict = "FAIL" if broken else "INVALID" if invalid else ("PASS" if all(enough.values()) and sanity else "FAIL")
     lines.append(f"Overall {verdict}")
     return verdict, lines
 

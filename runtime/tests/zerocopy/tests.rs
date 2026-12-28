@@ -1063,10 +1063,12 @@ pub fn intermittent_child() -> Outcome {
                 s => bad.push(format!("{name}: {}", status_name(s))),
             }
             seen.push(format!("{name}={}", status_name(status)));
-            screen.present();
+            // The player neither clears nor presents after a miss.
+            if status == OK {
+                screen.present();
+            }
 
             // The next frame has the picture.
-            screen.clear();
             let status = surface.redraw(whole(&screen));
             if status != OK {
                 bad.push(format!("{name}: next frame {}", status_name(status)));

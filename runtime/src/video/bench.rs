@@ -833,7 +833,10 @@ fn paced(o: &Options, clip: &mut Clip, signal: &AtomicBool) -> Result<Measured> 
             wait_until(due + o.hold_us * 1000, true);
         }
         let draw = now();
-        canvas.clear();
+        // Z clears for itself once it has a drawable, as in the player.
+        if o.variant != "Z" {
+            canvas.clear();
+        }
         let dst = FRect::new(x as f32, y as f32, w as f32, h as f32);
         if let Some(direct) = &direct {
             direct.draw(&canvas, dst)?;

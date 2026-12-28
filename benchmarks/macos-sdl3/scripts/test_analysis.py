@@ -277,6 +277,26 @@ class ReplacementDryRun(unittest.TestCase):
         self.assertIn("4k120 PASS 4/5", out)
         self.assertIn("Block 6 4k120 PASS", out)
 
+    def test_replacement_does_not_erase_a_zero_copy_failure(self):
+        late = "10/960 frames never shown; need at least 99% shown"
+        for reasons, expected in (
+                (["player exited with 1"], 1),
+                (["bench-video fallback metadata"], 1),
+                (["decoder leases remain live"], 1),
+                ([late], 0),  # one miss, as in a scored block
+                ([late, late], 1),
+                (["display is locked or has no console session"] * 2, 0)):
+            with self.subTest(reasons):
+                run, report, _, out = self.dry_run(
+                    {(i, "4k120", "Z"): reason for i, reason in enumerate(reasons, 1)})
+                self.assertEqual((run, report), (0, expected), out)
+
+    def test_a_late_run_and_a_scored_failure_are_two_misses(self):
+        _, report, _, out = self.dry_run(
+            {(1, "4k120", "Z"): "on-screen cadence outside two refresh periods of the clip span"},
+            {(2, "4k120", "Z")})
+        self.assertEqual(report, 1, out)
+
     def test_valid_failures_do_not_trigger_replacement(self):
         run, report, count, out = self.dry_run({}, {(1, "4k120", "Z"), (2, "4k120", "Z")})
         self.assertEqual((run, report, count), (0, 1, 5))
