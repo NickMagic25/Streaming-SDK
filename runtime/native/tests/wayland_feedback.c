@@ -1,6 +1,14 @@
 // Private socketpair compositor for exercising the actual feedback adapter.
 #define MOONLIGHT_WAYLAND_FEEDBACK
 #include "../wayland_feedback.c"
+#ifdef M7_TEST_PACING_BROKER
+#include "../../../modules/client/pacing_broker.h"
+#include "../../../plugins/native/pacing_loader.c"
+#else
+#include <dlfcn.h>
+// This standalone test owns its fixture module directly.
+void *ml_pacing_lookup(void *stack, const char *name) { return dlsym(stack, name); }
+#endif
 #include "presentation-time-server.h"
 #include <assert.h>
 #include <sys/socket.h>
@@ -67,7 +75,7 @@ static void bind_presentation(struct wl_client *client, void *data, uint32_t ver
     wp_presentation_send_clock_id(presentation, 1);
 }
 
-static void pump(struct fixture *fixture, struct tracker *tracker)
+static void read_as_sdl(struct fixture *fixture, struct tracker *tracker)
 {
     assert(wl_display_flush(fixture->client) >= 0);
     assert(wl_event_loop_dispatch(wl_display_get_event_loop(fixture->server), 0) == 0);
@@ -75,7 +83,61 @@ static void pump(struct fixture *fixture, struct tracker *tracker)
     // Simulate a read by SDL before the viewer checks for pending feedback.
     assert(wl_display_prepare_read_queue(fixture->client, tracker->queue) == 0);
     assert(wl_display_read_events(fixture->client) == 0);
+}
+
+static void pump(struct fixture *fixture, struct tracker *tracker)
+{
+    read_as_sdl(fixture, tracker);
     ml_feedback_poll_stats(tracker, &observed);
+}
+
+static void disconnect_with_buffered_timestamp(struct fixture *fixture, struct tracker *tracker,
+                                                struct wl_client *peer, int poll_first, int record_error)
+{
+    // Both the retired frame 4 and the active frame 13 have a timestamp queued.
+    for (unsigned i = 2; i <= 8; i += 6) {
+        wp_presentation_feedback_send_presented(fixture->held[i], 0, 6, 3, 16666667, 0, 48, 7);
+        wl_resource_destroy(fixture->held[i]);
+    }
+    read_as_sdl(fixture, tracker);
+    assert(tracker->presented == 1 && tracker->retired_callbacks == 0);
+    assert(tracker->pending[0].proxy && !tracker->pending[0].retired);
+    assert(tracker->pending[2].proxy && tracker->pending[2].retired);
+    assert(wl_display_get_error(fixture->client) == 0);
+
+    wl_client_destroy(peer);
+    struct pollfd fd = { .fd = wl_display_get_fd(fixture->client), .events = POLLIN };
+    assert(poll(&fd, 1, 1000) == 1 && (fd.revents & POLLHUP));
+    if (record_error) {
+        // SDL owns reads. The fixture emulates an SDL read on its empty default
+        // queue so libwayland records the fatal error without running callbacks.
+        assert(wl_display_prepare_read(fixture->client) == 0);
+        assert(wl_display_read_events(fixture->client) == -1);
+        int error = wl_display_get_error(fixture->client);
+        assert(error != 0);
+        printf("[fixture] peer HUP recorded as display error=%d with timestamps queued\n", error);
+    } else {
+        assert(wl_display_get_error(fixture->client) == 0);
+        puts("[fixture] peer HUP observable before a display error, with timestamps queued");
+    }
+
+    // A request can be reached after SDL_RenderPresent or another SDL operation
+    // detects loss, even before the next explicit private queue poll.
+    if (poll_first) {
+        ml_feedback_poll(tracker);
+        assert(tracker->presented == 1 && tracker->retired_callbacks == 0);
+        assert(tracker->suspended);
+    }
+    ml_feedback_request(tracker, 14);
+    assert(tracker->suspended && tracker->requested == 9 && tracker->inactive == 1);
+    ml_feedback_poll(tracker);
+    ml_feedback_poll(tracker);
+    assert(tracker->presented == 1 && tracker->discarded == 1 && tracker->retired_callbacks == 0);
+    assert(tracker->disposed == 7);
+    for (unsigned i = 0; i < MAX_PENDING; ++i) {
+        assert(!tracker->pending[i].proxy);
+    }
+    assert(tracker->requested == tracker->presented + tracker->discarded + tracker->disposed);
 }
 
 // The first-pixel timestamp is 125 us ahead of the completion event.
@@ -205,7 +267,7 @@ static void ordinary_vrr(struct fixture *f, struct wl_surface *surface)
     t->scheduled = t->adaptive = 1;
     t->flip_tolerance = 500;
     t->refresh_us = 8333;
-    t->module = dlopen(NULL, RTLD_NOW);
+    t->pacing_stack = t; // Non-null marker, no playout lookup in this test.
     assert(ml_feedback_core_slots(t));
     assert(t->worker && !t->swap_mode && !t->deadline);
     t->schedule.reserve = 14000;
@@ -611,6 +673,37 @@ static void timed_slot_test(void)
     free(t);
 }
 
+static void timed_slot_reserve_test(void)
+{
+    M7FifoTrials *t = m7_trials_open(m7_predictive_smooth,52776,8333,500,9995,120);
+    assert(t);
+    m7_trials_use_slots(t,34482);
+    M7FifoLatency *w = &t->run.latency;
+    t->run.observed = t->run.comparisons = 100;
+    t->run.severity = (M7Severity){1000,100000}; // A past stall is still in the score.
+    t->run.selected = t->count-1;
+    const uint64_t now = 6000000;
+    t->run.flip = now;
+    // A standing 40 ms offset. 95 originals could have been shown at
+    // 14 ms, and five took 35 ms. Don't charge the queue to service.
+    for (unsigned i=0; i<100; ++i)
+        m7_delay_observe(w,now-100+i,i<5 ? 5000 : 26000,i<5 ? 35000 : 14000);
+    assert(!m7_trials_met(t) && m7_delay_p95(w)<t->allowance);
+    assert(m7_trials_next(t,40000,now)==39975);
+    assert(m7_trials_next(t,22340,now)==22333);
+    assert(m7_trials_next(t,22333,now)==22333);
+    assert(m7_trials_next(t,22300,now)==22333);
+    assert(m7_trials_next(t,40000,now+M7_VRR_FEEDBACK_STALE_US)==40000);
+    // A sixth late original pushes readiness above the old reserve.
+    m7_delay_observe(w,now,5000,35000);
+    assert(m7_trials_next(t,22333,now)==22458);
+    assert(m7_trials_next(t,40000,now)==40000);
+    // A shorter preset allowance still takes priority.
+    t->allowance = 8620;
+    assert(m7_trials_next(t,23000,now)==22975);
+    free(t);
+}
+
 static void latency_goal_test(void)
 {
     M7FifoTrials *t = m7_trials_open(m7_predictive_smooth,25000,8333,500,9900,60);
@@ -678,6 +771,57 @@ static void latency_goal_test(void)
     assert(m7_trials_next(t,30000,t->run.flip)==30125);
     m7_trials_display(t,0,0,0,&control,0);
     assert(!t->run.latency.count && m7_trials_next(t,30000,2000000)==30000);
+    free(t);
+}
+
+static void timed_slot_high_refresh_test(void)
+{
+    M7FifoTrials *t = m7_trials_open(m7_predictive_smooth,45200,6060,500,9900,120);
+    assert(t);
+    m7_trials_use_slots(t,3184);
+    M7FifoControl control = {0};
+    // 157 FPS on a 165 Hz display. The 4.15 ms GPU-to-flip tail is
+    // physical time, even when timed requests land 1.5 ms early.
+    const unsigned count = 4*M7_ADAPTIVE_BLOCK;
+    uint64_t slot = 100000;
+    for (unsigned i=1; i<=count; ++i) {
+        slot += 6370;
+        M7WholeTiming s = {.next={i,573*i,0,1},.receive=slot,.assembled=slot+2500};
+        m7_trials_slot(t,i,slot,0);
+        m7_trials_submit(t,i,&s,0,slot+11200,slot+2620,slot+4000,11200);
+        m7_trials_display(t,i,slot+10350,6370,&control,-1500);
+        m7_trials_gpu(t,i,slot+6200,&control,-1500);
+        if (i<count) assert(!t->run.tail_confirmed);
+    }
+    assert(t->run.tail_confirmed && t->run.immediate==slot+10350);
+    // Two originals later the display can recover only 2 x 310 us.
+    // The no-hold clock buys temporary room even if a past burst is
+    // still in the score window. Never borrow it across a missing ID.
+    const uint64_t now = t->run.flip;
+    M7FifoLatency *w = &t->run.latency;
+    *w = (M7FifoLatency){0};
+    for (unsigned i=0; i<100; ++i)
+        m7_delay_observe(w,now-99+i,2000,i<10 ? 13500 : 8500);
+    t->run.severity = (M7Severity){2000,100000};
+    m7_trials_slot(t,count+2,slot+12740,0);
+    assert(!m7_trials_refresh_budget(t));
+    M7WholeTiming next = {.next={count+1,573*(count+1),0,1},.receive=slot+6370,.assembled=slot+8870};
+    m7_trials_submit(t,count+1,&next,0,slot+17570,slot+8990,slot+10370,11200);
+    assert(m7_trials_refresh_budget(t)==13914);
+    assert(m7_trials_next(t,13000,now)==13250);
+    assert(m7_trials_next(t,13800,now)==13914);
+    assert(m7_trials_next(t,14600,now)==14100);
+    assert(m7_trials_next(t,13000,now+M7_VRR_FEEDBACK_STALE_US)==13000);
+    for (unsigned i=1; i<=6; ++i) m7_delay_observe(w,now+i,3184,8500);
+    assert(m7_trials_next(t,13000,now+6)==13000);
+    for (unsigned i=7; i<=12; ++i) m7_delay_observe(w,now+i,3384,8500);
+    assert(m7_trials_next(t,13000,now+12)==12975);
+    t->run.severity.loss_us=0;
+    assert(m7_trials_next(t,13000,now+12)<=13000);
+    m7_trials_slot(t,count+3,slot+19110,0);
+    assert(!m7_trials_refresh_budget(t));
+    m7_trials_reset(t);
+    assert(!t->run.tail_confirmed && !t->run.early_us);
     free(t);
 }
 
@@ -1199,11 +1343,12 @@ static uint64_t intended_interval(Policy *p)
     return intervals[p->committed];
 }
 
-static void source_relative_hud_test(int fifo)
+static void source_relative_hud_test(int fifo, int deferred)
 {
     Policy policy = {0};
     M7PacingV1 api = {.size=sizeof(api),.commit=committed,.intended_interval=intended_interval};
     struct tracker t = {.adaptive=1,.hud_tolerance=500,.smooth_timing=1,.api=&api,.policy=&policy};
+    if (deferred) t.last_interval = intended_interval;
     if (fifo) {
         t.trials = m7_trials_open(m7_predictive_smooth,34482,8333,500,9950,120);
         assert(t.trials);
@@ -1221,6 +1366,7 @@ static void source_relative_hud_test(int fifo)
         t.hud_motion = (M7Motion){i,rtp,0,i!=9};
         t.target=submit+4300;
         ml_feedback_commit(&t,i,submit,0);
+        if (deferred) assert(t.hud_packets[i].intended == 0);
         if (i==1) continue;
         const unsigned id=i-1;
         stamp+=gaps[id];
@@ -1330,26 +1476,47 @@ static void buffer_hud_test(void)
 
 static void timed_slot_provider_test(const char *path)
 {
+#ifdef M7_TEST_PACING_BROKER
+    const M7SettingV1 config[] = {{"graph_line_width", "2"}, {NULL, NULL}};
+    const PacingLayer layer = {"core.vrr", NULL, path, config, 0, 1};
+    char error[256];
+    static const PacingBroker broker = {
+        m7_pacing_broker_load, m7_pacing_broker_symbol, m7_pacing_broker_unload
+    };
+    PacingStack *module = ml_pacing_load_with_broker(&layer, 1, error, sizeof(error), NULL, &broker);
+    assert(module && !*error);
+    const M7PacingV1 *api = ml_pacing_table(module);
+    assert(ml_pacing_lookup(module, "m7_vrr_last_interval_v1"));
+#else
     void *module = dlopen(path,RTLD_NOW|RTLD_LOCAL);
     assert(module);
     M7GetPacingV1 query = (M7GetPacingV1)dlsym(module,"m7_get_pacing_v1");
-    assert(query && m7_pacing_has_timed_slot(query()));
+    assert(query);
+    const M7PacingV1 *api = query();
+#endif
+    assert(m7_pacing_has_timed_slot(api));
     const int32_t presets[][6] = {
-        {1,500,9900,120,500,1}, {1,1000,9950,120,500,1}, {1,4000,9995,120,500,1}
+        {1,4*116,9900,120,500,1}, {1,8*116,9950,120,500,1}, {1,16*116,9995,120,500,1}
     };
+    const int rates[] = {30,60,116,120,157,240,360};
+    for (unsigned r=0; r<sizeof(rates)/sizeof(*rates); ++r) {
+        for (int ms=1; ms<=50; ++ms) {
+            struct tracker t = {0};
+            const int32_t settings[] = {1,ms*rates[r],9900,120,500,1};
+            configure_fifo(&t,rates[r],rates[r]+8,settings);
+            assert(t.fifo_hold && t.fifo_allowance==1000ULL*ms);
+        }
+    }
     const uint64_t start = client_time;
     for (unsigned mode=0; mode<3; ++mode) for (int repair=0; repair<=1; ++repair) {
         const int32_t *settings = presets[mode];
-        const int budget = settings[1];
-        struct tracker t = {.module=module, .api=query(), .scheduled=1, .adaptive=1, .worker=1,
-            .swap_mode=repair, .smooth_timing=1, .refresh_us=8333, .flip_tolerance=500,
-            .goal_bp=settings[2], .history_seconds=120, .fifo_allowance=1000ULL*budget/116,
-            .fifo_limit=m7_fifo_limit(116,120,budget), .fifo_extra=m7_fifo_extra(116,120,budget),
-            .fifo_hold=m7_fifo_hold(116,120,budget)};
-        t.policy = t.api->open(116,120,1,1,1,M7_FIXED_ONE_PENDING,settings);
+        struct tracker t = {.pacing_stack=module, .api=api, .scheduled=1, .adaptive=1, .worker=1,
+            .swap_mode=repair, .smooth_timing=1, .refresh_us=8333};
+        configure_fifo(&t,116,120,settings);
+        t.policy = t.api->open(116,120,1,1,1,M7_FIXED_ONE_PENDING | M7_FIXED_BUFFER_TIME,settings);
         assert(t.policy && !ml_feedback_enable_playout(&t,2));
         assert(ml_feedback_enable_playout(&t,repair ? 3 : 5)==2 && t.trials && t.trials->slots);
-        assert(t.trials->allowance==1000ULL*budget/116 && t.fifo_limit==m7_fifo_capacity(8333));
+        assert(t.trials->allowance==(4000ULL<<mode) && t.fifo_limit==m7_fifo_capacity(8333));
         assert(!!t.buffered_playout==repair);
         for (unsigned i=1; i<=4; ++i) {
             client_time = start+8622*i;
@@ -1380,15 +1547,21 @@ static void timed_slot_provider_test(const char *path)
         free(t.trials);
     }
     client_time = start;
+#ifdef M7_TEST_PACING_BROKER
+    ml_pacing_free(module);
+#else
     dlclose(module);
+#endif
 }
 
 int main(int argc, char **argv)
 {
     buffer_hud_test();
     ordinary_hud_test();
-    source_relative_hud_test(0);
-    source_relative_hud_test(1);
+    for (int deferred=0; deferred<=1; ++deferred) {
+        source_relative_hud_test(0, deferred);
+        source_relative_hud_test(1, deferred);
+    }
     matched_handoff_clock();
     early_hardware_event();
     struct tracker t = {.refresh_us=8333, .flip_tolerance=500};
@@ -1406,9 +1579,12 @@ int main(int argc, char **argv)
     predictive_goal_test(6000);
     trial_choice_test();
     timed_slot_test();
+    timed_slot_high_refresh_test();
     timed_slot_tail_test();
+    timed_slot_reserve_test();
     latency_goal_test();
-    if (argc>1) timed_slot_provider_test(argv[1]);
+    int loss = argc == 2 && !strncmp(argv[1], "--peer-", 7);
+    if (argc>1 && !loss) timed_slot_provider_test(argv[1]);
     trial_history_test(10,500);
     trial_history_test(120,550);
     trial_history_test(300,500);
@@ -1433,10 +1609,13 @@ int main(int argc, char **argv)
     assert(wl_global_create(fixture.server, &wp_presentation_interface, 1, &fixture, bind_presentation));
     struct tracker *tracker = open_tracker(NULL, fixture.client, (struct wl_surface *)surface);
     assert(tracker && !tracker->log_frames);
+    observe_drawable(tracker, 1280, 720);
     // Enable before the compositor announces its clock. Reusing the tracker
     // must preserve the original listener and the accounting for pending IDs.
     assert(!ml_feedback_enable_logging(NULL));
     assert(ml_feedback_enable_logging(tracker) && tracker->log_frames);
+    ml_feedback_resize(tracker);
+    assert(tracker->generation == 1 && !tracker->settling);
     ml_feedback_request(tracker, 1);
     assert(tracker->unavailable == 1);
     pump(&fixture, tracker);
@@ -1464,14 +1643,57 @@ int main(int argc, char **argv)
     for (unsigned i = 2; i < 8; ++i) {
         assert(tracker->pending[i].proxy);
     }
-    ml_feedback_suspend(tracker);
-    assert(!ml_feedback_enable_logging(tracker));
-    assert(tracker->disposed == 6);
-    for (unsigned i = 0; i < 8; ++i) {
+    ml_feedback_resize(tracker);
+    assert(tracker->disposed == 6 && tracker->generation == 2);
+    for (unsigned i = 2; i < 8; ++i) {
+        assert(tracker->pending[i].proxy && tracker->pending[i].retired);
+    }
+    observe_drawable(tracker, 960, 540);
+    ml_feedback_request(tracker, 11);
+    ml_feedback_after_present(tracker);
+    ml_feedback_request(tracker, 12);
+    ml_feedback_after_present(tracker);
+    assert(tracker->resizing_withheld == 2 && tracker->settling == 0);
+    ml_feedback_request(tracker, 13);
+    assert(tracker->requested == 9 && tracker->pending[0].generation == 2);
+    assert(wl_display_flush(fixture.client) >= 0);
+    assert(wl_event_loop_dispatch(wl_display_get_event_loop(fixture.server), 0) == 0);
+    assert(fixture.requests == 9);
+    if (loss) {
+        int raw_hangup = !strcmp(argv[1], "--peer-hangup");
+        int poll_first = !strcmp(argv[1], "--peer-loss-poll");
+        assert(raw_hangup || poll_first || !strcmp(argv[1], "--peer-loss-request"));
+        disconnect_with_buffered_timestamp(&fixture, tracker, peer,
+                                            raw_hangup || poll_first, !raw_hangup);
+        ml_feedback_close(tracker);
+        goto cleanup;
+    }
+
+    wp_presentation_feedback_send_presented(fixture.held[2], 0, 4, 3, 16666667, 0, 46, 7);
+    wl_resource_destroy(fixture.held[2]);
+    wp_presentation_feedback_send_presented(fixture.held[8], 0, 5, 3, 16666667, 0, 47, 7);
+    wl_resource_destroy(fixture.held[8]);
+    pump(&fixture, tracker);
+    assert(tracker->retired_callbacks == 1 && tracker->presented == 2 && tracker->discarded == 1);
+    assert(!tracker->pending[2].proxy && !tracker->pending[0].proxy);
+    for (unsigned i = 3; i < 8; ++i) {
+        assert(tracker->pending[i].proxy && tracker->pending[i].retired);
+    }
+    assert(tracker->requested == tracker->presented + tracker->discarded + tracker->disposed);
+    void *borrowed_display = NULL;
+    assert(ml_feedback_replacement_source(tracker, &borrowed_display) == 2);
+    assert(borrowed_display == fixture.client);
+    assert(!same_surface(tracker, fixture.client, NULL));
+    borrowed_display = NULL;
+    assert(ml_feedback_replacement_source(tracker, &borrowed_display) == 0);
+    assert(!borrowed_display);
+    for (unsigned i = 0; i < MAX_PENDING; ++i) {
         assert(!tracker->pending[i].proxy);
     }
-    ml_feedback_request(tracker, 11);
-    assert(tracker->inactive == 1 && tracker->requested == 8);
+    assert(tracker->disposed == 6);
+    ml_feedback_request(tracker, 14);
+    assert(tracker->inactive == 1 && tracker->requested == 9);
+    assert(!ml_feedback_enable_logging(tracker));
     ml_feedback_close(tracker);
 
     // A scheduled viewer must hold the next commit even with the HUD off.
@@ -1623,6 +1845,7 @@ int main(int argc, char **argv)
     ml_feedback_close(tracker);
     ordinary_vrr(&fixture, (struct wl_surface *)surface);
     timed_fifo(&fixture, (struct wl_surface *)surface);
+cleanup:
     wl_proxy_destroy(surface);
     wl_display_disconnect(fixture.client);
     wl_display_destroy_clients(fixture.server);

@@ -2,6 +2,9 @@
 // replay clock. No SDL window, compositor, network or GPU is required.
 #define MOONLIGHT_WAYLAND_FEEDBACK
 #include "../wayland_feedback.c"
+#include <dlfcn.h>
+// This standalone test owns its fixture module directly.
+void *ml_pacing_lookup(void *stack, const char *name) { return dlsym(stack, name); }
 
 static uint64_t clock_us;
 uint64_t ml_frame_clock(void) { return clock_us; }
@@ -18,13 +21,13 @@ struct tracker *replay_open(const int32_t config[9], int simulate, int baseline)
     if (!path || *path != '/') return NULL;
     struct tracker *t = calloc(1, sizeof(*t));
     if (!t) return NULL;
-    t->module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!t->module) {
+    t->pacing_stack = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!t->pacing_stack) {
         fprintf(stderr, "%s\n", dlerror());
         free(t);
         return NULL;
     }
-    M7GetPacingV1 query = (M7GetPacingV1)dlsym(t->module, "m7_get_pacing_v1");
+    M7GetPacingV1 query = (M7GetPacingV1)dlsym(t->pacing_stack, "m7_get_pacing_v1");
     t->api = query ? query() : NULL;
     const int fps = config[0], hz = config[1], pacing = config[2];
     const int32_t *vrr = config + 3;
@@ -33,7 +36,7 @@ struct tracker *replay_open(const int32_t config[9], int simulate, int baseline)
         t->policy = t->api->open(fps, hz, 1, 1, 1,
                 M7_FIXED_ONE_PENDING | (pacing ? M7_FIXED_PACING : 0), vrr);
     if (!t->policy) {
-        dlclose(t->module);
+        dlclose(t->pacing_stack);
         free(t);
         return NULL;
     }
@@ -48,7 +51,7 @@ struct tracker *replay_open(const int32_t config[9], int simulate, int baseline)
         && !ml_feedback_core_slots(t)) {
         fprintf(stderr, "Core VRR deadline API unavailable\n");
         t->api->close(t->policy);
-        dlclose(t->module);
+        dlclose(t->pacing_stack);
         free(t);
         return NULL;
     }
@@ -58,7 +61,7 @@ struct tracker *replay_open(const int32_t config[9], int simulate, int baseline)
 void replay_close(struct tracker *t)
 {
     t->api->close(t->policy);
-    dlclose(t->module);
+    dlclose(t->pacing_stack);
     free(t);
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish one stable v3 plugin or host release to a static repository."""
+"""Publish one signed v3 plugin or host release to a static repository."""
 import argparse
 import hashlib
 import json
@@ -28,10 +28,14 @@ def publish(repo: Path, module: str, target: str, version: str, artifact: Path, 
         raise ValueError("Invalid module ID")
     if not re.fullmatch(r"(?:linux|windows|macos|android)-[a-z0-9_]+", target):
         raise ValueError("Expected a host OS and architecture, e.g. linux-x86_64")
-    if len(version) > 64 or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) or any(
-        int(n) >= 2**64 for n in version.split(".")
-    ):
-        raise ValueError("Expected a stable major.minor.patch version")
+    base, sep, pre = version.partition("-")
+    if (len(version) > 64 or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", base)
+            or any(int(n) >= 2**64 for n in base.split("."))
+            or sep and any(not re.fullmatch(r"[a-zA-Z0-9-]+", part)
+                           or (part.isdigit() and len(part) > 1 and part.startswith("0"))
+                           for part in pre.split("."))):
+        raise ValueError("Expected major.minor.patch with an optional SemVer prerelease")
+    index = "pre-release.json" if sep else "latest.json"
     bundle = bundle or module == "vibeshine-core"
     image = artifact.read_bytes()
     if not 0 < len(image) <= (256 if bundle else 128) * 1024**2:
@@ -46,7 +50,7 @@ def publish(repo: Path, module: str, target: str, version: str, artifact: Path, 
     directory.mkdir(parents=True, exist_ok=True)
     # Never expose a new index before its content-addressed artifact is available.
     with tempfile.TemporaryDirectory(dir=directory) as temp:
-        for name, content in [(digest + ".bin", image), ("latest.json", json.dumps(release).encode())]:
+        for name, content in [(digest + ".bin", image), (index, json.dumps(release).encode())]:
             staged = Path(temp) / name
             staged.write_bytes(content)
             os.replace(staged, directory / name)

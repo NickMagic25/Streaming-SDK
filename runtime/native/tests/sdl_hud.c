@@ -124,10 +124,10 @@ int main(int argc, char **argv) {
     assert(hud->previous.rendered==116 && hud->previous.received_mbps==464);
     assert(hud->previous.gpu_draw_us==1500 && hud->previous.decode_samples==114);
     M7StreamLines lines;
-    m7_stream_layout(&lines,&hud->previous,2560,1440,116,"PyroWave",0);
+    m7_stream_layout(&lines,&hud->previous,&hud->remote,2560,1440,116,"PyroWave",0);
     assert(lines.count==12);
     M7StreamLines combined;
-    m7_stream_layout(&combined,&hud->previous,2560,1440,116,"PyroWave",1);
+    m7_stream_layout(&combined,&hud->previous,&hud->remote,2560,1440,116,"PyroWave",1);
     assert(combined.count==11);
     assert(!strcmp(combined.text[3],"Rendering frame rate: 116.00 FPS"));
     M7PacingScore score = {.eligible=750,.failed=1,.unavoidable=3,.worst_us=6123,.accepted=760,.matched=757};
@@ -186,10 +186,16 @@ int main(int argc, char **argv) {
     assert(!memcmp(offscreen->pixels,edited->pixels,sizeof edited->pixels));
     assert(edited->previous.rendered==116 && edited->previous.received_mbps==464);
     M7CompactText expected = hud->compact;
-    assert(!m7_hud_present(reject_rows,&hud->previous,2560,1440,116,"PyroWave",&lines,&expected));
+    assert(!m7_hud_present(reject_rows,&hud->previous,NULL,2560,1440,116,"PyroWave",&lines,&expected));
     assert(!strcmp(expected.latency,hud->compact.latency) && lines.count==12);
     ml_sdl_hud_close(edited);
     ml_sdl_hud_close(offscreen);
+    // A signed formatter sees a hosted report without changing the v1 prefix.
+    M7RemoteStats report = {.window_ms=1000,.sent=100,.unusable=5};
+    M7StreamLines updated;
+    m7_stream_layout(&updated,&hud->previous,&report,2560,1440,116,"PyroWave",0);
+    assert(m7_hud_present(ml_hud_format_v1,&hud->previous,&report,2560,1440,116,"PyroWave",&updated,&expected));
+    assert(updated.count==lines.count && strstr(updated.text[5],"Remote client: 95.00 FPS | Dropped: 5.00%"));
     // Enabling swap stats must leave the entire capture row intact.
     uint32_t last_row[STEP][WIDTH];
     memcpy(last_row,&hud->pixels[15*STEP],sizeof last_row);
@@ -266,15 +272,50 @@ int main(int argc, char **argv) {
     M7StreamStats cpu;
     ml_stats_read(3000000,&cpu);
     assert(!cpu.gpu_draw_us);
-    m7_stream_layout(&lines,&cpu,1280,720,60,"H.264",0);
+    m7_stream_layout(&lines,&cpu,NULL,1280,720,60,"H.264",0);
     assert(!strcmp(lines.text[lines.count-2],"Frame queue / render: 1.00 / 1.00 ms"));
     SDL_SetRenderDrawColor(renderer,0,0,0,255);
     SDL_RenderClear(renderer);
     int local = ml_sdl_hud_draw(hud,renderer,3000000,2560,1440,116,"PyroWave",hud);
     assert(local > 4*STEP && local < 10*STEP && hud->area.w < WIDTH);
     if (argc>2) assert(SDL_SaveBMP(screen,argv[2]));
+    // A hosted viewer replaces its loopback loss and latency. The HUD keeps its height.
+    M7RemoteStats remote = {.window_ms=1000,.sent=120,.unusable=3,.repaired=2,.recoveries=1,.acknowledged=12,
+                            .delivery_us=8100,.round_trip_us=3000};
+    ml_stats_remote(3200000,&remote);
+    M7RemoteStats current;
+    ml_stats_remote_read(3199999,&current); // The report arrived during the draw.
+    assert(current.window_ms==1000);
+    ml_stats_remote_read(3300000,&current);
+    M7StreamLines hosted;
+    m7_stream_layout(&hosted,&hud->previous,&current,1280,720,60,"H.264",0);
+    m7_stream_layout(&lines,&hud->previous,NULL,1280,720,60,"H.264",0);
+    assert(hosted.count==lines.count);
+    int loss=-1, trip=-1;
+    for (unsigned i=0;i<hosted.count;i++) {
+        if (!strcmp(hosted.text[i],"Remote client: 117.00 FPS | Dropped: 2.50% | Repaired: 2")) loss=i;
+        else if (!strcmp(hosted.text[i],"Remote network: 3.0 ms RTT | 8.1 ms frame receipt | 1 recovered | 0 keyframe requests")) trip=i;
+        else assert(!strcmp(hosted.text[i],lines.text[i]));
+    }
+    assert(loss>=0 && trip>loss);
+    m7_stream_layout(&hosted,&hud->previous,&current,1280,720,60,"H.264",1);
+    assert(strstr(hosted.text[4],"Frames dropped: remote client 2.50% | frame pacing"));
+    assert(ml_sdl_hud_draw(hud,renderer,3300000,1280,720,60,"H.264",hud)>0);
+    assert(!memcmp(&hud->remote,&current,sizeof current));
+    remote.delivery_us = remote.round_trip_us = UINT32_MAX;
+    ml_stats_remote(3400000,&remote);
+    ml_stats_remote_read(3400000,&current);
+    m7_stream_layout(&hosted,&hud->previous,&current,1280,720,60,"H.264",0);
+    assert(strstr(hosted.text[trip],"Remote network: N/A RTT | N/A frame receipt"));
+    ml_stats_remote_read(6399999,&current);
+    assert(current.window_ms==1000);
+    ml_stats_remote_read(6400000,&current);
+    assert(!current.window_ms);
+    ml_stats_remote(3050000,&remote);
     ml_stats_gpu_frame(3001000,0,0,0,2100);
     ml_stats_start(3100000,NULL);
+    ml_stats_remote_read(3100000,&current);
+    assert(!current.window_ms);
     ml_stats_read(4100000,&cpu);
     assert(!cpu.gpu_draw_us);
     ml_sdl_hud_close(hud);

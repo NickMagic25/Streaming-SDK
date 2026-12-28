@@ -66,7 +66,7 @@ int main(int argc, char **argv) {
   }
   LauncherPlugins::Standalone options{"org.example.viewer", "1.0.0", data.path(), package.path()};
   LauncherPlugins manager(args.first(), options);
-  const QString repo = "moonlight:collection", filter = "moonlight.shadow-lift";
+  const QString repo = "tsuki:collection", filter = "tsuki.shadow-lift";
   if (!request(manager, "state") || !manager.loaded() || !manager.installed().isEmpty() ||
       manager.providers().size() != 1 || row(manager.providers(), "core.client-protocol.demo").isEmpty() ||
       !row(manager.available(), filter).value("installable").toBool()) {

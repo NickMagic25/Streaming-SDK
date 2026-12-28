@@ -26,7 +26,7 @@ operation.status	empty	json	Read provider, decorators, skipped IDs, skipped_deta
 operation.close	empty	json	Close the active operation and return null
 identity	empty	json	Read viewer id, version and storage paths
 state	empty	json	Read viewer manager protocol state envelope
-request	json	json	Send one to four viewer manager command strings and return the protocol envelope
+request	json	json	Send one to five viewer manager command strings and return the protocol envelope
 run_command	json	json	Dispatch a launcher command array to stdout and return whether handled
 run_preflight	json	json	Dispatch trusted native checks with explicit host approval and return whether handled
 protocol.run	json	json	Run plugin management arguments with progress and result on stdout and return null

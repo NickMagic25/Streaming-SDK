@@ -44,7 +44,8 @@ test=modules/client/tests/plugin_draw.c
 "${CC:-cc}" $flags -fPIC "$shared" -DFAIL_EFFECT "$test" -o "$package/core.video-draw.fail.$ext"
 cat > "$package/video-draw.fail.json" <<'JSON'
 {"id":"core.video-draw.fail","contract":"video-draw/2","name":"Fail once","version":"1.0.0",
- "claims":["picture.effect"],"supports":{"core.video-draw.warm":"^1"}}
+ "claims":{"picture.effect":"stackable"},
+ "dependencies":{"https://github.com/Nonary/Streaming-SDK/blob/main/client/examples/draw/video-draw.warm.json":"^1"}}
 JSON
 "${CC:-cc}" $flags modules/client/plugin_draw.c modules/client/draw_gl.c "$test" "$lib" \
     -Xlinker -rpath -Xlinker "$libdir" $libs -lm -o "$work/test"

@@ -1,6 +1,6 @@
 // Exercise the actual loader on Linux with a signed no-op C backend.
 // No input is injected into the workstation.
-#![cfg(target_os = "linux")]
+#![cfg(all(feature = "host", target_os = "linux"))]
 
 use std::{env, path::Path, process::Command};
 use streaming_device_output::{

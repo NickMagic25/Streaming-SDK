@@ -9,6 +9,15 @@ pub type PacingEntry = unsafe extern "C" fn() -> *const c_void;
 /// M7ConfigurePacingV1 in provider_settings.h.
 pub type ConfigurePacing = unsafe extern "C" fn(*const crate::native::KeyValue) -> c_int;
 
+/// Process-local adapter to a player-owned isolated worker. The plugin
+/// manager remains usable without linking the player or its sandbox runtime.
+#[repr(C)]
+pub struct PacingBroker {
+    pub load: unsafe extern "C" fn(*const c_void) -> *mut c_void,
+    pub symbol: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    pub unload: unsafe extern "C" fn(*mut c_void),
+}
+
 impl Manager {
     /// Load the selected video-pacing/1 providers and apply their settings.
     ///
@@ -29,6 +38,14 @@ impl PacingPlugin {
     /// The selection must consist of trusted native packages.
     pub unsafe fn load(_: &Arranged) -> Result<Self> {
         Err("video-pacing/1 requires a 64-bit process".into())
+    }
+    /// # Safety
+    /// As for [Self::load]. No broker is opened on unsupported targets.
+    pub unsafe fn load_with_broker(_: &Arranged, _: Option<&'static PacingBroker>) -> Result<Self> {
+        Err("video-pacing/1 requires a 64-bit process".into())
+    }
+    pub fn stack(&self) -> *mut c_void {
+        match *self {}
     }
     pub fn table(&self) -> *const c_void {
         match *self {}
@@ -76,12 +93,13 @@ mod loader {
         configure: Option<ConfigurePacing>,
     }
     unsafe extern "C" {
-        fn ml_pacing_load_with_owner(
+        fn ml_pacing_load_with_broker(
             layers: *const Layer,
             count: u32,
             error: *mut u8,
             size: usize,
             owner: *const Owner,
+            broker: *const PacingBroker,
         ) -> *mut c_void;
         fn ml_pacing_free(stack: *mut c_void);
         fn ml_pacing_table(stack: *const c_void) -> *const c_void;
@@ -101,6 +119,8 @@ mod loader {
     pub struct PacingPlugin {
         // M7PacingV1::open has no context. Reserve the loader even while
         // configuring providers, when native code may re-enter the host.
+        #[cfg(any(windows, target_os = "linux"))]
+        _bindings: Vec<crate::native::ApiBindings>,
         _lease: MutexGuard<'static, ()>,
         stack: NonNull<c_void>,
         ids: Vec<String>,
@@ -115,7 +135,20 @@ mod loader {
         /// # Safety
         /// Use only trusted native packages resolved by Preferences::arrange.
         /// Join any HUD worker and close the policy before dropping this handle.
-        pub unsafe fn load(Arranged { plugins, chain }: &Arranged) -> Result<Self> {
+        pub unsafe fn load(selection: &Arranged) -> Result<Self> {
+            unsafe { Self::load_with_broker(selection, None) }
+        }
+
+        /// Load all layers through a single broker when one is supplied.
+        /// An unavailable worker never triggers a native load.
+        ///
+        /// # Safety
+        /// Follow [Self::load]. Broker handles must remain valid until unload,
+        /// and all returned symbols must conform to the provider ABI.
+        pub unsafe fn load_with_broker(
+            Arranged { plugins, chain }: &Arranged,
+            broker: Option<&'static PacingBroker>,
+        ) -> Result<Self> {
             // Match LAYERS in pacing_loader.c before building bit masks or
             // nesting calls to with_settings.
             if plugins.is_empty() {
@@ -130,7 +163,14 @@ mod loader {
                 if provider.descriptor.contract != "video-pacing/1" {
                     return Err("invalid video-pacing/1 selection".into());
                 }
+                #[cfg(any(windows, target_os = "linux"))]
+                if broker.is_some() && provider.requires_native_api() {
+                    return Err("isolated pacing workers cannot share native API tables".into());
+                }
                 match provider.entry {
+                    Some(_) if broker.is_some() => {
+                        return Err("isolated pacing workers cannot run linked providers".into());
+                    }
                     Some(Linked::Pacing { get, configure }) if owner.is_none() => {
                         owner = Some(Owner {
                             index: index as u32,
@@ -203,16 +243,25 @@ mod loader {
                     answers: chain.values().any(|c| c.contains(&ids[i])).into(),
                 });
             }
+            // Pin imports for the lifetime of every native provider. Only
+            // resolve after the complete selection has passed validation.
+            #[cfg(any(windows, target_os = "linux"))]
+            let bindings = plugins
+                .iter()
+                .filter(|s| broker.is_none() && s.provider.entry.is_none())
+                .map(|s| unsafe { crate::native::ApiBindings::pacing(&s.provider) })
+                .collect::<Result<Vec<_>>>()?;
             let mut error = [0u8; 256];
             // SAFETY: every string and settings array lives through this call. The
             // loader checks each table and keeps the modules until Drop.
             let stack = settled(&mut layers, plugins, &mut |layers| unsafe {
-                ml_pacing_load_with_owner(
+                ml_pacing_load_with_broker(
                     layers.as_ptr(),
                     layers.len() as u32,
                     error.as_mut_ptr(),
                     error.len(),
                     owner.as_ref().map_or(ptr::null(), ptr::from_ref),
+                    broker.map_or(ptr::null(), ptr::from_ref),
                 )
             })?;
             let problem = String::from_utf8_lossy(
@@ -226,11 +275,13 @@ mod loader {
                 }
             })?;
             let mut plugin = Self {
+                #[cfg(any(windows, target_os = "linux"))]
+                _bindings: bindings,
                 _lease: lease,
                 stack,
                 ids,
                 #[cfg(not(windows))]
-                paths,
+                paths: if broker.is_some() { Vec::new() } else { paths },
                 off: 0,
             };
             if crate::native::sdl2_loaded() {
@@ -282,8 +333,14 @@ mod loader {
             unsafe { ml_pacing_table(self.stack.as_ptr()) }
         }
 
+        /// Opaque stack borrowed by the Wayland tracker for ml_pacing_lookup.
+        /// Stop all tracker callbacks before dropping the plugin.
+        pub fn stack(&self) -> *mut c_void {
+            self.stack.as_ptr()
+        }
+
         /// The library whose plan runs, for its separate playout exports.
-        /// A linked planner has no library path and returns null.
+        /// Linked and brokered planners return null.
         #[cfg(not(windows))]
         pub fn planner(&self) -> *const c_char {
             self.paths

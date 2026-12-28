@@ -1,4 +1,5 @@
 // External consumer. The test process chooses the destination, never the stream.
+#include "provider_outputs.h"
 #include "provider_extensions.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +21,7 @@ static void *open_stream(const M7OpenV1 *info) {
     if (!path || info->size < sizeof(*info)) return NULL;
     Consumer *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
-    c->file = fopen(path, "ab");
+    c->file = fixture_append(path, "ab");
     if (!c->file) { free(c); return NULL; }
     c->channels = info->channels;
     c->rate = info->rate;

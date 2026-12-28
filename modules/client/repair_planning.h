@@ -30,23 +30,31 @@ static inline M7PolicyStats m7_log_repair_score(const M7PacingV1 *api, Policy *p
   return m7_log_pacing_stats(api, policy, stats, enabled);
 }
 
-// Presenter-side bridge. Call exactly one planner, even if the proposal is
-// declined. Only an accepted cadence may extend the presenter's wait budget.
-static inline uint64_t m7_plan_repair(const M7PacingV1 *api, Policy *policy,
-    const M7FrameMeta *frame, uint64_t decoded, uint64_t now, int *latch,
-    int result, uint32_t phase, uint64_t refresh, M7RepairScheduleV1 *schedule) {
+// The native presenter and the combined SDK request must offer the same
+// cadence and phase, including at the deadline and refresh boundaries.
+static inline M7TimingProposalV1 m7_repair_proposal(int result, uint32_t phase, uint64_t now,
+    uint64_t refresh, uint64_t target, uint32_t period) {
   M7TimingProposalV1 proposal = {sizeof(M7TimingProposalV1), 0, 0, 0, 0};
   if (result == 1) {
     proposal.flags |= M7_TIMING_RECONSTRUCTED;
     proposal.intended_rtp = phase;
   }
-  if ((result == 0 || result == 1) && schedule->target_us > now &&
-      schedule->target_us - now <= M7_VRR_QUEUE_HORIZON_US &&
-      schedule->source_period_us > refresh && schedule->source_period_us <= 25000) {
+  if ((result == 0 || result == 1) && target > now &&
+      target - now <= M7_VRR_QUEUE_HORIZON_US && period > refresh && period <= 25000) {
     proposal.flags |= M7_TIMING_CADENCE;
-    proposal.target_us = schedule->target_us;
-    proposal.source_period_us = schedule->source_period_us;
+    proposal.target_us = target;
+    proposal.source_period_us = period;
   }
+  return proposal;
+}
+
+// Presenter-side bridge. Call exactly one planner, even if the proposal is
+// declined. Only an accepted cadence may extend the presenter's wait budget.
+static inline uint64_t m7_plan_repair(const M7PacingV1 *api, Policy *policy,
+    const M7FrameMeta *frame, uint64_t decoded, uint64_t now, int *latch,
+    int result, uint32_t phase, uint64_t refresh, M7RepairScheduleV1 *schedule) {
+  M7TimingProposalV1 proposal = m7_repair_proposal(result, phase, now, refresh,
+                                                  schedule->target_us, schedule->source_period_us);
   schedule->source_period_us = proposal.source_period_us;
   if (!proposal.flags) return api->plan(policy, frame, decoded, now, latch);
   if (m7_pacing_has_proposal(api)) {

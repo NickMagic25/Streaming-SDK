@@ -402,6 +402,17 @@ def static_frame_check(client, viewer):
     print("[video] Successfully presented still frame stayed active beyond 10 seconds")
 
 
+def check_shared_worker(contents):
+    # The output device runs in its own crash barrier. Decoding uses the
+    # same isolated SDK worker as transport and video, on distinct channels.
+    roles = ("stereo-worker", "video-decoder", "common-c")
+    channels = [re.search(rf"core\.{role}: core channel (\d+)", contents) for role in roles]
+    check(contents.count("core.tsuki: shared SDK User worker") == 1
+          and all(channels) and len({m[1] for m in channels}) == len(roles),
+          "Expected one SDK worker with distinct transport, video and audio channels")
+    print("[audio] Transport, video and Opus share one SDK User worker")
+
+
 def stream_check(stack, source, viewer, client_env, app_id, audio_sink, vaapi_recovery=False):
     advance = source_pattern(source)
     log = WORK / "client-stream.log"
@@ -444,6 +455,7 @@ def stream_check(stack, source, viewer, client_env, app_id, audio_sink, vaapi_re
             return None
 
         worker_pid, stream_id = wait_for("active sink receiving real wire Opus", 8, audible)
+        check_shared_worker(log.read_text())
         worker_status = Path(f"/proc/{worker_pid}/status").read_text()
         check(f"PPid:\t{client.pid}\n" in worker_status, "Viewer sink is not owned by the stream's worker")
         # A host may create a separate managed sink for the session. Locate
@@ -518,12 +530,14 @@ def stream_check(stack, source, viewer, client_env, app_id, audio_sink, vaapi_re
 
 
 def check_vaapi_recovery(contents):
+    opened = "[decode] VA-API device opened"
     hardware = "[decode] hardware frame verified and downloaded at negotiated depth/chroma"
     fault = re.findall(r"injecting output failure at network sequence (\d+) after (\d+) hardware presents", contents)
     acquired = re.findall(r"output frame leases acquired (\d+), released (\d+)", contents)
     recovered = re.findall(r"software recovery presented after network IDR sequence (\d+)", contents)
     requested = "active transport requested a fresh IDR"
-    check(contents.count(hardware) == 1 and len(fault) == len(acquired) == len(recovered) == 1
+    check(contents.count(opened) == contents.count(hardware) == 1
+          and len(fault) == len(acquired) == len(recovered) == 1
           and contents.count(requested) == 1, "Incomplete or repeated VA-API recovery transitions")
     failed_seq, presents = map(int, fault[0])
     leased, released = map(int, acquired[0])
@@ -532,7 +546,7 @@ def check_vaapi_recovery(contents):
           "Recovery IDR must be newer than the faulted network unit")
     check(presents >= 5 and presents <= leased == released,
           "Hardware output lease imbalance during fallback")
-    check(contents.index(hardware) < contents.index("injecting output failure") <
+    check(contents.index(opened) < contents.index(hardware) < contents.index("injecting output failure") <
           contents.index("output frame leases acquired") < contents.index(requested) <
           contents.index("software recovery presented after network IDR"),
           "Expected hardware present, fault, release, IDR request and software recovery in order")
@@ -582,13 +596,18 @@ def stereo_tones(samples, seconds, expected):
 
 
 def audio_disk_check():
-    path = WORK / "stereo.raw"
-    env = dict(os.environ, SDL_AUDIODRIVER="disk", SDL_AUDIO_DISK_OUTPUT_FILE=str(path))
-    playback = subprocess.run([CLIENT, "audio-fixture"], env=env, text=True, timeout=10,
-                              check=True, capture_output=True)
+    # SDL's disk driver needs a filename. Give it this one anonymous output
+    # through the worker, without making the test directory writable by plugins.
+    with os.fdopen(os.memfd_create("stereo.raw"), "rb") as output:
+        fd = output.fileno()
+        env = dict(os.environ, XDG_DATA_HOME=str(WORK / "audio-data"),
+                   SDL_AUDIODRIVER="disk", SDL_AUDIO_DISK_OUTPUT_FILE=f"/proc/self/fd/{fd}")
+        playback = subprocess.run([CLIENT, "audio-fixture"], env=env, text=True, timeout=10,
+                                  pass_fds=(fd,), capture_output=True)
+        check(playback.returncode == 0, f"Audio disk fixture failed: {playback.stderr}")
+        samples = array.array("h", output.read())
     check("2 concealed" in playback.stdout and "800 submitted" in playback.stdout,
-          "Expected two concealed losses and all 800 submissions in the audio fixture")
-    samples = array.array("h", path.read_bytes())
+          f"Expected two concealed losses and all 800 submissions in the audio fixture: {playback.stdout}")
     stereo_tones(samples, .5, (440, 880))
     stereo_tones(samples, 2.5, (880, 440))
     print("[audio] SDL disk independently confirmed 440/880 Hz then 880/440 Hz, with two concealed losses")
@@ -602,7 +621,8 @@ def private_pulse(stack, label):
     settings = dict(XDG_RUNTIME_DIR=str(runtime),
                     DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime / 'bus'}",
                     PULSE_SERVER=f"unix:{runtime / 'pulse/native'}", PULSE_SINK=name, SDL_AUDIODRIVER="pulseaudio")
-    env = dict(os.environ, **settings)
+    env = dict(os.environ, **settings, XDG_CONFIG_HOME=str(work / "config"),
+               XDG_STATE_HOME=str(work / "state"), XDG_DATA_HOME=str(work / "data"))
 
     def pactl(*args):
         return subprocess.run(["pactl", *args], env=env, timeout=2, capture_output=True)
@@ -616,8 +636,8 @@ def private_pulse(stack, label):
              lambda: True if pactl("info").returncode == 0 else None)
     check(pactl("load-module", "module-null-sink", f"sink_name={name}").returncode == 0,
           f"Private {label} Pulse null sink did not start")
-    # The module can return before WirePlumber publishes the new sink.
-    wait_for(f"private {label} Pulse null sink selection", 5,
+    # PipeWire can acknowledge module creation before the sink is selectable.
+    wait_for(f"private {label} Pulse null sink selection", 6,
              lambda: True if pactl("set-default-sink", name).returncode == 0 else None)
     return settings, pulse, pactl
 
@@ -625,8 +645,8 @@ def private_pulse(stack, label):
 def audio_disconnect_check():
     with contextlib.ExitStack() as stack:
         settings, pulse, _ = private_pulse(stack, "loss")
-        env = dict(os.environ, **settings)
         work = WORK / "pulse-loss"
+        env = dict(os.environ, XDG_DATA_HOME=str(work / "data"), **settings)
         log = work / "client.log"
         client = start(stack, [CLIENT, "audio-fixture"], env, log)
 

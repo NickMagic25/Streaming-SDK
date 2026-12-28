@@ -50,11 +50,20 @@ typedef struct {
   M7ConfigurePacingV1 configure;
 } PacingOwner;
 
+// The application supplies one static broker for the entire isolated stack.
+// Never mix its opaque handles with platform library handles.
+typedef struct {
+  void *(*load)(const void *);
+  void *(*symbol)(void *, const char *);
+  void (*unload)(void *);
+} PacingBroker;
+
 typedef struct {
   M7PacingV1 api;
   const M7PacingV1 *table; // api, or the only plugin's own
   uint32_t count, off;
   int active;
+  const PacingBroker *broker;
   uint8_t at[SLOTS];
   struct {
     void *module;
@@ -182,7 +191,10 @@ static Policy *s_open(int fps, int refresh, int adaptive, int scheduled, int vsy
 void ml_pacing_free(PacingStack *s) {
   if (!s) return;
   for (uint32_t i = 0; i < s->count; ++i) {
-    if (s->layer[i].module) module_close(s->layer[i].module);
+    if (s->layer[i].module) {
+      if (s->broker) s->broker->unload(s->layer[i].module);
+      else module_close(s->layer[i].module);
+    }
     free(s->layer[i].id);
     free(s->layer[i].version);
   }
@@ -197,14 +209,27 @@ static char *copy(const char *text) {
   return out ? memcpy(out, text, n) : NULL;
 }
 
+static uintptr_t lookup(const PacingStack *s, uint32_t index, const char *name) {
+  void *module = s->layer[index].module;
+  if (!module) return 0; // Linked owner, or layer unavailable.
+  return s->broker ? (uintptr_t)s->broker->symbol(module, name) : module_find(module, name);
+}
+
 // error receives the first problem, also when the others carry on without it.
-PacingStack *ml_pacing_load_with_owner(const PacingLayer *layers, uint32_t count, char *error, size_t size,
-                                       const PacingOwner *owner) {
+PacingStack *ml_pacing_load_with_broker(const PacingLayer *layers, uint32_t count, char *error, size_t size,
+                                       const PacingOwner *owner, const PacingBroker *broker) {
   if (!error || !size) return NULL;
   *error = 0;
   if (loaded || !layers || !count || count > LAYERS ||
+      (broker && (owner || !broker->load || !broker->symbol || !broker->unload)) ||
       (owner && (owner->index >= count || !owner->get || layers[owner->index].next))) {
     snprintf(error, size, "%s", loaded ? "a pacing stack is already loaded" : "invalid pacing layers");
+    return NULL;
+  }
+  // Only the stock role has a worker implementation. Do not hand raw
+  // tables to an optional wrapper or accept an alias for this provider.
+  if (broker && (count != 1 || !layers[0].id || strcmp(layers[0].id, "core.vrr") || layers[0].next)) {
+    snprintf(error, size, "no SDK worker for this video-pacing/1 selection");
     return NULL;
   }
   PacingStack *s = calloc(1, sizeof(*s));
@@ -212,6 +237,7 @@ PacingStack *ml_pacing_load_with_owner(const PacingLayer *layers, uint32_t count
     snprintf(error, size, "could not allocate pacing stack");
     return NULL;
   }
+  s->broker = broker;
   s->count = count;
   for (uint32_t i = 0; i < count; ++i) {
     const char *problem = NULL;
@@ -226,14 +252,15 @@ PacingStack *ml_pacing_load_with_owner(const PacingLayer *layers, uint32_t count
     }
     s->layer[i].next = layers[i].next;
     s->layer[i].answers = layers[i].answers;
-    void *module = s->layer[i].module = linked ? NULL : module_open(layers[i].path);
+    void *module = s->layer[i].module = linked ? NULL :
+      broker ? broker->load(layers[i].path) : module_open(layers[i].path);
     if (!linked && !module) {
-      problem = "could not load the library";
-      code = module_error();
+      problem = broker ? "could not start the SDK pacing worker" : "could not load the library";
+      if (!broker) code = module_error();
     } else {
-      M7GetPacingV1 query = linked ? owner->get : (M7GetPacingV1)module_find(module, "m7_get_pacing_v1");
+      M7GetPacingV1 query = linked ? owner->get : (M7GetPacingV1)lookup(s, i, "m7_get_pacing_v1");
       const M7PacingV1 *api = s->layer[i].api = query ? query() : NULL;
-      if (!linked) s->layer[i].support = (M7SupportV1)module_find(module, "m7_support_v1");
+      if (!linked) s->layer[i].support = (M7SupportV1)lookup(s, i, "m7_support_v1");
       // Only a plugin with others behind it may leave functions out.
       if (!api || api->version != 1 || !entry(api, SLOT(open)) || !entry(api, SLOT(close)) || !entry(api, SLOT(reset)) ||
           !entry(api, SLOT(capture_graph)) != !entry(api, SLOT(draw_graph)) ||
@@ -243,7 +270,7 @@ PacingStack *ml_pacing_load_with_owner(const PacingLayer *layers, uint32_t count
         problem = "supports other plugins but does not export m7_support_v1";
       else if (layers[i].settings) {
         M7ConfigurePacingV1 configure = linked ? owner->configure :
-          (M7ConfigurePacingV1)module_find(module, "m7_configure_pacing_v1");
+          (M7ConfigurePacingV1)lookup(s, i, "m7_configure_pacing_v1");
         if (!configure || configure(layers[i].settings)) problem = "did not accept its pacing settings";
       }
     }
@@ -259,6 +286,11 @@ PacingStack *ml_pacing_load_with_owner(const PacingLayer *layers, uint32_t count
   return loaded = s;
 }
 
+PacingStack *ml_pacing_load_with_owner(const PacingLayer *layers, uint32_t count, char *error, size_t size,
+                                       const PacingOwner *owner) {
+  return ml_pacing_load_with_broker(layers, count, error, size, owner, NULL);
+}
+
 PacingStack *ml_pacing_load(const PacingLayer *layers, uint32_t count, char *error, size_t size) {
   return ml_pacing_load_with_owner(layers, count, error, size, NULL);
 }
@@ -269,4 +301,12 @@ uint32_t ml_pacing_off(const PacingStack *s) { return s->off; }
 // The one whose plan runs. Its separate playout exports are an alternative to
 // plan, so the host must not take those from anyone else.
 uint32_t ml_pacing_planner(const PacingStack *s) { return s->count == 1 ? 0 : s->at[SLOT(plan)]; }
+// Wayland borrows the current planner from the presenter. Never reopen
+// a native path, especially when the policy runs in a worker.
+void *ml_pacing_lookup(void *stack, const char *name) {
+  const PacingStack *s = stack;
+  if (!s || !name) return NULL;
+  uint32_t i = ml_pacing_planner(s);
+  return i < s->count && !(s->off & 1u << i) ? (void *)lookup(s, i, name) : NULL;
+}
 int ml_pacing_supports_proposals(const PacingStack *s) { return m7_pacing_has_proposal(s->table); }

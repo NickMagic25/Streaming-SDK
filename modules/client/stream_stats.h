@@ -27,6 +27,12 @@ typedef struct {
     int32_t buffer_us; // Timed Vulkan median above headroom. Negative until matched.
     M7Severity severity;
 } M7DisplayHud;
+// The outer connection of a hosted viewer, measured by its host. The person watching sees this
+// connection, not the viewer's loopback one. Counts cover one window. UINT32_MAX is unknown.
+typedef struct {
+  uint32_t window_ms, sent, unusable, repaired, recoveries, keyframe_requests, acknowledged;
+  uint32_t delivery_us, round_trip_us;
+} M7RemoteStats;
 typedef struct { char policy[448], latency[128]; } M7CompactText;
 void ml_stats_compact(const M7PolicyStats *p,const M7CaptureStats *c,const M7CaptureWindow *window,int32_t flip_delay_us,M7CompactText *out);
 void ml_stats_compact_score(const M7PolicyStats *p,const M7PacingScore *score,const M7DisplayHud *displayHud,const M7CaptureStats *c,
@@ -41,6 +47,9 @@ M7RepaintStats ml_stats_repaint(void);
 void ml_stats_changed_pixels(uint64_t now,uint32_t changed,uint32_t total);
 void ml_stats_append_repaint(char *text,size_t size,const M7RepaintStats *stats,int separate_line);
 void ml_stats_read(uint64_t now,M7StreamStats *out);
+void ml_stats_remote(uint64_t now,const M7RemoteStats *report);
+// Zeroed without a recent report.
+void ml_stats_remote_read(uint64_t now,M7RemoteStats *out);
 #ifdef __cplusplus
 }
 #endif

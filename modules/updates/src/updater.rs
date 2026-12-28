@@ -73,12 +73,10 @@ impl Schedule {
         match File::open(file) {
             Ok(f) => {
                 let mut schedule: Self = serde_json::from_slice(&read(f, 1 << 20)?)?;
-                // Retired development feeds. Never move Pre-Release users to a faster track.
-                match schedule.channel.as_deref() {
-                    Some("canary") => schedule.channel = Some("nightly".into()),
-                    Some("pre-release") => schedule.channel = Some("stable".into()),
-                    _ => return Ok(schedule),
+                if !matches!(schedule.channel.as_deref(), Some("nightly" | "canary")) {
+                    return Ok(schedule);
                 }
+                schedule.channel = Some("pre-release".into());
                 schedule.results.clear();
                 schedule.last_check = None;
                 schedule.next_check = None;

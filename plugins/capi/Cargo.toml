@@ -7,8 +7,11 @@ publish = false
 [lib]
 name = "streaming_plugins"
 crate-type = ["cdylib", "staticlib", "rlib"]
-# Same library name as the Rust crate. The C API is documented in plugin_manager.h.
+# The C shim shares its library name with the Rust dependency, which
+# confuses rustdoc when testing it separately. It has no Rust examples.
+# See plugin_manager.h for the C API and src/lib.rs for its unit tests.
 doc = false
+doctest = false
 
 [dependencies]
 serde_json = "1.0.154"

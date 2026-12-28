@@ -97,13 +97,13 @@ Open with `{"kind":"client","id":"org.example.viewer","version":"1.0.0"}`. Optio
 | run_preflight | Trusted launcher argument array | Boolean handled flag after explicit approval |
 | incident | Object with level (warn or error), operation, message, reason and outcome | null, escaped incident on stderr |
 | state | none | Full manager state envelope |
-| request | One to four strings in a JSON array, each at most 16 KiB | Original manager protocol envelope |
+| request | One to five strings in a JSON array, each at most 16 KiB | Original manager protocol envelope |
 | module | [action, id] with null ID allowed for list | Signed distribution operation result |
 | module_updater | [action, argument or null] | Core updater result |
 | selected | Versioned contract string such as "video-filter/1" | Number selected without loading libraries |
 | managed | Boolean allowing controller maps | Active signed revisions, filter and pad |
 
-`request` forwards the [client manager](../plugins/README.md) command set including preview, trust, refresh, remove-repo, install, update, uninstall, enable, disable, save-settings and choose. For example, send `["state"]`. Obtain user approval of the publisher fingerprint before trust. Call blocking updates off the UI thread.
+`request` forwards the [client manager](../plugins/README.md) command set including preview, trust, refresh, remove-repo, install, update, uninstall, enable, disable, save-settings and choose. For example, send `["state"]`. To review a release, send `["preview", source, channel]` with a GitHub repository URL and `stable` or `prerelease`, or an absolute file path and `zip`. After confirming the publisher fingerprint and selected plugin, send `["install-release", source, channel, preview.pin, pluginId]`. Obtain user approval of the publisher fingerprint before trust. Call blocking updates off the UI thread.
 
 The launcher preflight route executes native package code. It requires a trusted application peer returning JSON true to `managers.authorize_preflight` after verifying the application identity, bundled_plugins directory and args. Only approve trusted packages implementing the SDK ABI. Never send credentials, raw protocol data or unverified causal claims in incidents.
 

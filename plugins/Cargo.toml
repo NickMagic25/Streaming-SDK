@@ -18,6 +18,11 @@ test-support = []
 player-modules = ["dep:streaming-input", "dep:streaming-redirection", "dep:streaming-decode", "dep:streaming-hud"]
 
 [dependencies]
+moonlight-launch-sdk = { path = "../runtime/launch-sdk" }
+vibeshine-sdk = { path = "../host", features = ["interfaces"] }
+vibeshine-sdk-security = { path = "../host/security" }
+zip = { version = "2.6.1", default-features = false, features = ["deflate-flate2", "flate2"] }
+flate2 = "1"
 streaming-hud = { path = "../modules/hud", optional = true }
 streaming-updates = { path = "../modules/updates" }
 streaming-input = { path = "../modules/input", features = ["updates"], optional = true }

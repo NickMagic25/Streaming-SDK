@@ -58,7 +58,7 @@ def release(root, key, serial, buttons):
         (root / "message").write_bytes(data)
         return openssl(root, "pkeyutl", "-sign", "-rawin", "-inkey", "publisher", "-in", "message")
 
-    module = f"moonlight7-module/1\n{CONTRACT}\n{PLUGIN}\n".encode() + bytes(buttons)
+    module = f"tsuki-module/1\n{CONTRACT}\n{PLUGIN}\n".encode() + bytes(buttons)
     digest = sha256(module).hexdigest()
     manifest = dict(id=PLUGIN, name="Buttons", description="Face map", publisher="Fixture",
                     category="Input", version=f"{serial}.0.0", contract=CONTRACT, sha256=digest)

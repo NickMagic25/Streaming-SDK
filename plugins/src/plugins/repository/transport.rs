@@ -110,10 +110,50 @@ fn agent(deadline: Duration) -> ureq::Agent {
 }
 
 pub(super) fn get(address: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut res = agent(Duration::from_secs(15))
-        .get(address)
+    request(address, limit, None)
+}
+
+pub(super) fn github(address: &str, limit: usize, binary: bool) -> Result<Vec<u8>> {
+    request(address, limit, Some(binary))
+}
+fn request(address: &str, limit: usize, github: Option<bool>) -> Result<Vec<u8>> {
+    let client = agent(Duration::from_secs(15));
+    let mut url = address.to_owned();
+    let mut res = client
+        .get(&url)
+        .header("User-Agent", "Tsuki-Plugin-Manager")
+        .header(
+            "Accept",
+            match github {
+                Some(true) => "application/octet-stream",
+                Some(false) => "application/vnd.github+json",
+                None => "*/*",
+            },
+        )
         .call()
         .map_err(|_| Problem::Offline)?;
+    for _ in 0..2 {
+        if !res.status().is_redirection() {
+            break;
+        }
+        let next = res
+            .headers()
+            .get("location")
+            .and_then(|h| h.to_str().ok())
+            .ok_or(Problem::BadAddress)?;
+        let asset = github == Some(true)
+            && url == address
+            && next.starts_with("https://release-assets.githubusercontent.com/")
+            && next.len() <= 8192
+            && next
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'#' && b != b'\\');
+        if !asset && !crate::plugins::dependencies::release_redirect(address, &url, next) {
+            return Err(Problem::BadAddress.into());
+        }
+        url = next.to_owned();
+        res = client.get(&url).call().map_err(|_| Problem::Offline)?;
+    }
     match res.status().as_u16() {
         200 => (),
         300..=399 => return Err(Problem::BadAddress.into()),

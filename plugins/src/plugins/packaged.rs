@@ -4,13 +4,19 @@
 //! Community catalogs and plugin storage never authorize native code.
 use super::{
     Descriptor, bounded_file,
-    claims::{self, Claimant, Lead, Settled, Supports},
+    claims::{self, Claimant, Declaration, Lead, Mode, Settled, Supports},
     client_protocol::Bindings,
+    dependencies::{self, Links},
     manifest::{self, Config, Setting},
     settings, store,
 };
 use crate::{Manager, Result};
 use serde::Deserialize;
+mod lock;
+mod resolution;
+pub use lock::release_lock;
+pub use resolution::Import;
+pub(super) use resolution::{Row, plan, report};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -103,9 +109,27 @@ pub struct Provider {
     /// Plugins this one was made to work with when both want the same thing.
     #[serde(default, deserialize_with = "claims::versions")]
     supports: Supports,
-    /// Absent means the contract's default, see `Slot::claims`.
+    #[serde(flatten)]
+    pub(super) links: Links,
+    #[serde(default, deserialize_with = "dependencies::unique")]
+    pub(crate) provides: BTreeMap<String, String>,
+    #[serde(default, rename = "yieldTo", deserialize_with = "dependencies::unique")]
+    yield_to: BTreeMap<String, String>,
     #[serde(default)]
-    claims: Option<Vec<String>>,
+    claims: Option<Declaration>,
+    #[serde(skip)]
+    modes: BTreeMap<String, Mode>,
+    #[serde(skip)]
+    resolved: resolution::Resolution,
+    #[serde(
+        default,
+        rename = "privileges",
+        deserialize_with = "default_privileges"
+    )]
+    _privileges: (),
+    #[serde(default, rename = "conflicts", deserialize_with = "removed")]
+    _old_conflict: (),
+
     /// The linked application default, or `<slot>.json` if there is none.
     #[serde(skip)]
     incumbent: bool,
@@ -119,6 +143,29 @@ pub struct Provider {
     // from package bindings, a repository or the user's settings.
     #[serde(skip)]
     pub(crate) entry: Option<Linked>,
+}
+
+fn removed<'de, D: serde::Deserializer<'de>>(_: D) -> std::result::Result<(), D::Error> {
+    Err(serde::de::Error::custom("use dependencies and claims"))
+}
+
+// A core binding can document the SDK default but can never request a worker
+// channel, extra operations or elevation. Require an object even for defaults.
+fn default_privileges<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<(), D::Error> {
+    use serde::de::Error;
+    use vibeshine_sdk_security::Request;
+    let fields = super::dependencies::unique::<_, serde_json::Value>(input)?;
+    let request: Request =
+        serde_json::from_value(serde_json::Value::Object(fields.into_iter().collect()))
+            .map_err(D::Error::custom)?;
+    if request != Request::default() {
+        return Err(D::Error::custom(
+            "core plugins require default User privileges",
+        ));
+    }
+    Ok(())
 }
 
 fn module_for<'a>(
@@ -188,6 +235,11 @@ fn defaults(manager: &Manager, slot: Slot) -> impl Iterator<Item = Provider> + '
         }
         p.descriptor.contract = contract;
         p.slot = Some(slot);
+        p.modes = slot
+            .default_claims()
+            .into_iter()
+            .map(|name| (name, Mode::Exclusive))
+            .collect();
         p.incumbent = true;
         Some(p)
     })
@@ -241,7 +293,7 @@ fn selected(
 
 enum ModuleResult<T> {
     List(T),
-    Action(streaming_updates::Outcome),
+    Action(streaming_updates::Outcome, bool),
     LauncherPath(Option<PathBuf>),
 }
 
@@ -257,7 +309,16 @@ fn module_operation<T>(
     let mut modules = Vec::new();
     let mut bindings = Vec::new();
     let run = |module: &streaming_updates::Module<'_>| {
-        streaming_updates::execute(module, action).map(ModuleResult::Action)
+        let native_only = manager.requires_native_mode(module.contract);
+        streaming_updates::execute(module, action)
+            .map(|outcome| ModuleResult::Action(outcome, native_only))
+    };
+    let launcher_path = |module: &streaming_updates::Module<'_>| {
+        if manager.bundled_providers_only {
+            return Ok(ModuleResult::LauncherPath(None));
+        }
+        let path = streaming_updates::selected(module)?.map(|update| update.path);
+        Ok(ModuleResult::LauncherPath(path))
     };
     let list = action == "list" && id.is_empty();
     #[cfg(feature = "player-modules")]
@@ -282,8 +343,7 @@ fn module_operation<T>(
             } else if id == module.id {
                 // Only the Qt launcher needs a path across the process boundary.
                 if action == "launcher-path" && id == LAUNCHER_INPUT {
-                    let path = streaming_updates::selected(&module)?.map(|update| update.path);
-                    return Ok(ModuleResult::LauncherPath(path));
+                    return launcher_path(&module);
                 }
                 return run(&module);
             }
@@ -350,8 +410,7 @@ fn module_operation<T>(
             let version = d.version.as_deref().ok_or("missing bundled version")?;
             let m = module_for(slot, id, &d.contract, version);
             if slot == Slot::LauncherUi && action == "launcher-path" {
-                let path = streaming_updates::selected(&m)?.map(|update| update.path);
-                return Ok(ModuleResult::LauncherPath(path));
+                return launcher_path(&m);
             }
             return run(&m);
         }
@@ -367,6 +426,45 @@ fn module_operation<T>(
 }
 
 impl Manager {
+    /// Restrict executable provider selection to bundled implementations.
+    /// A player using isolated workers can still stage and roll back updates.
+    /// Client-protocol JSON is validated data and remains eligible.
+    /// This selection policy does not itself sandbox a native implementation.
+    pub fn with_bundled_providers_only(mut self, bundled_only: bool) -> Self {
+        self.bundled_providers_only = bundled_only;
+        self
+    }
+
+    fn requires_native_mode(&self, contract: &str) -> bool {
+        self.bundled_providers_only
+            && (matches!(
+                contract,
+                "launcher-input/1"
+                    | "client-input/1"
+                    | "client-input-policy/1"
+                    | "ml-ffmpeg/1"
+                    | "hud-presentation/1"
+            ) || Slot::from_contract(contract).is_some_and(|slot| slot != Slot::ClientProtocol))
+    }
+
+    fn annotate_update_report(&self, mut report: serde_json::Value) -> serde_json::Value {
+        if self.bundled_providers_only
+            && let Some(modules) = report
+                .get_mut("modules")
+                .and_then(serde_json::Value::as_array_mut)
+        {
+            for entry in modules {
+                if entry["contract"]
+                    .as_str()
+                    .is_some_and(|c| self.requires_native_mode(c))
+                {
+                    entry["requires_native_mode"] = true.into();
+                }
+            }
+        }
+        report
+    }
+
     /// Make one linked application implementation the default for a media
     /// slot. The binding uses the ordinary package schema without `library`
     /// or `supports`. Registration reads metadata only. A package can wrap
@@ -463,6 +561,10 @@ impl Manager {
         {
             return Err("pacing settings require a configure callback".into());
         }
+        // Linked callbacks have no trusted artifact to pin or export.
+        if p.links != Links::default() || !p.provides.is_empty() {
+            return Err("linked defaults cannot name package dependencies or exports".into());
+        }
         if p.library.is_some() || !p.supports.is_empty() {
             return Err("linked defaults cannot name a library or support another provider".into());
         }
@@ -495,7 +597,9 @@ impl Manager {
     /// * `launcher-path` returns the launcher module's `id` and selected `path`,
     ///   or a null path when the bundled resource is in use.
     ///
-    /// No output is written to stdout. A new selection applies on next launch.
+    /// No output is written to stdout. An installed update takes effect on
+    /// the next eligible launch. A module marked `requires_native_mode` keeps
+    /// its bundled implementation while provider isolation is active.
     pub fn module(&self, action: &str, id: &str) -> Result<serde_json::Value> {
         match module_operation(self, action, id, |inventory| {
             let modules: Vec<_> = inventory
@@ -508,8 +612,14 @@ impl Manager {
                 .collect();
             Ok(serde_json::json!({ "modules": modules }))
         })? {
-            ModuleResult::List(report) => Ok(report),
-            ModuleResult::Action(outcome) => Ok(serde_json::to_value(outcome)?),
+            ModuleResult::List(report) => Ok(self.annotate_update_report(report)),
+            ModuleResult::Action(outcome, native_only) => {
+                let mut report = serde_json::to_value(outcome)?;
+                if native_only {
+                    report["requires_native_mode"] = true.into();
+                }
+                Ok(report)
+            }
             ModuleResult::LauncherPath(path) => Ok(serde_json::json!({
                 "id": id, "path": serde_json::to_value(path)?
             })),
@@ -526,7 +636,7 @@ impl Manager {
         match module_operation(self, "list", "", |modules| {
             streaming_updates::updater::run("client", modules, action, argument)
         })? {
-            ModuleResult::List(report) => Ok(report),
+            ModuleResult::List(report) => Ok(self.annotate_update_report(report)),
             _ => unreachable!("inventory requests cannot perform a single module action"),
         }
     }
@@ -538,7 +648,14 @@ pub fn module_command(manager: &Manager, action: &str, id: &str) -> Result<()> {
         Ok(())
     })? {
         ModuleResult::List(()) | ModuleResult::LauncherPath(None) => (),
-        ModuleResult::Action(outcome) => println!("{outcome}"),
+        ModuleResult::Action(outcome, native_only) => {
+            println!("{outcome}");
+            if native_only {
+                eprintln!(
+                    "Provider isolation is active. This module uses its bundled implementation until native mode is enabled."
+                );
+            }
+        }
         ModuleResult::LauncherPath(Some(path)) => println!("{}", serde_json::to_string(&path)?),
     }
     Ok(())
@@ -555,7 +672,7 @@ impl Slot {
     }
 
     /// The versioned name that bindings and provider tables declare.
-    pub(crate) fn contract(self) -> String {
+    pub fn contract(self) -> String {
         format!(
             "{}/{}",
             self.layout().0,
@@ -587,6 +704,10 @@ impl Slot {
         Self::Audio,
         Self::Data,
     ];
+
+    pub fn interface(self) -> &'static str {
+        self.layout().0
+    }
 
     pub fn layout(self) -> (&'static str, &'static str, &'static str) {
         let lib = std::env::consts::DLL_EXTENSION;
@@ -620,6 +741,14 @@ impl Slot {
             | Self::SessionHooks => Sharing::Shared,
             _ => Sharing::Exclusive,
         }
+    }
+
+    /// A stackable operation must support explicit handoff to the next implementation.
+    pub fn can_stack(self) -> bool {
+        matches!(
+            self,
+            Self::Pacing | Self::VideoFilter | Self::VideoDraw | Self::Desktop
+        )
     }
 
     /// Contracts where running one plugin behind another makes sense.
@@ -690,12 +819,17 @@ impl Slot {
             .find(|p| p.slot == Some(self))
     }
 
+    fn updates_enabled(self, manager: &Manager) -> bool {
+        (!manager.bundled_providers_only || self == Self::ClientProtocol)
+            && streaming_updates::sources_enabled()
+    }
+
     pub fn beside_backend(self, manager: &Manager) -> Result<Option<Provider>> {
         if self.owner(manager).is_none() {
             let Some(root) = self.directory(manager)? else {
                 return Ok(None);
             };
-            if !streaming_updates::sources_enabled() {
+            if !self.updates_enabled(manager) {
                 return self.resolve(&root);
             }
             if self.resolve(&root)?.is_none() && self.sharing() != Sharing::Single {
@@ -743,7 +877,7 @@ impl Slot {
             return Ok(Vec::new());
         };
         let mut entries = self.resolve_all(&root)?;
-        if !streaming_updates::sources_enabled() {
+        if !self.updates_enabled(manager) {
             return Ok(entries);
         }
         let linked = entries.is_empty();
@@ -840,11 +974,26 @@ impl Slot {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn arranged(self, root: &Path, picks: &[(&str, &str)]) -> Result<Arranged> {
-        let found = self
+        let picks = picks
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        let mut providers = self
             .resolve_all(root)?
             .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        if providers
+            .iter()
+            .any(|p| p.links.source.is_some() || p.links.all().next().is_some())
+        {
+            for slot in Self::HOST.iter().chain(Self::MEDIA).filter(|s| **s != self) {
+                providers.extend(slot.resolve_all(root)?.into_iter().flatten());
+            }
+        }
+        let found = plan(&providers, &Default::default(), &picks)
+            .into_iter()
+            .filter(|p| p.slot == Some(self) && !p.resolved.disabled)
             .map(|provider| {
-                let provider = provider?;
                 Ok(Selection {
                     config: provider.page(&Default::default())?.config,
                     provider,
@@ -852,14 +1001,7 @@ impl Slot {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(settle(
-            self,
-            found,
-            &picks
-                .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect(),
-        ))
+        resolved_slot(self, found, &picks)
     }
 
     /// Absence selects the linked default. A broken explicit selection must
@@ -978,14 +1120,57 @@ impl Slot {
         {
             return Err(format!("{} cannot support those plugins for {slot}", d.id).into());
         }
-        if let Some(claims) = &mut p.claims {
-            for claim in claims.iter_mut() {
-                *claim = self
-                    .claim(claim)
-                    .ok_or_else(|| format!("{} claims unknown {claim}", d.id))?;
+        if !p.links.valid(&d.id, false)
+            || p.provides.len() > 16
+            || p.provides.iter().any(|(k, v)| {
+                k.is_empty()
+                    || k.len() > 64
+                    || !k
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+                    || v.len() > 128
+                    || semver::Version::parse(v).is_err()
+            })
+            || (!p.provides.is_empty() && p.links.source.is_none())
+            || (self == Self::LauncherUi || self == Self::ClientProtocol)
+                && (!p.provides.is_empty() || p.links.all().next().is_some())
+        {
+            return Err(format!("invalid dependencies or exports for {}", d.id).into());
+        }
+        let declared = match &p.claims {
+            None => self
+                .default_claims()
+                .into_iter()
+                .map(|k| (k, Mode::Exclusive))
+                .collect(),
+            Some(Declaration::Names(names)) => names
+                .iter()
+                .map(|k| (k.clone(), Mode::Exclusive))
+                .collect::<Vec<_>>(),
+            Some(Declaration::Modes(m)) => m.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        };
+        if declared.len() > 32 || (self.sharing() == Sharing::Exclusive && declared.len() != 1) {
+            return Err(format!("invalid claims for {}", d.id).into());
+        }
+        for (key, mode) in declared {
+            let claim = if self.sharing() == Sharing::Exclusive
+                && key == slot
+                && !matches!(p.claims, Some(Declaration::Names(_)))
+            {
+                key
+            } else {
+                self.claim(&key)
+                    .ok_or_else(|| format!("{} claims unknown {key}", d.id))?
+            };
+            if (mode == Mode::Stackable && !self.can_stack())
+                || p.modes.insert(claim, mode).is_some()
+            {
+                return Err(format!("invalid or repeated claim for {}", d.id).into());
             }
-            if claims.iter().collect::<BTreeSet<_>>().len() != claims.len() || claims.len() > 32 {
-                return Err(format!("{} repeats a claim", d.id).into());
+        }
+        for (claim, src) in &p.yield_to {
+            if !p.modes.contains_key(claim) || !p.links.all().any(|(url, _, _)| url == src) {
+                return Err(format!("invalid conditional claim {claim} for {}", d.id).into());
             }
         }
         p.incumbent = name.is_empty();
@@ -993,6 +1178,9 @@ impl Slot {
             .version
             .take()
             .filter(|v| v.len() <= 128 && semver::Version::parse(v).is_ok());
+        if p.links.source.is_some() && d.version.is_none() {
+            return Err(format!("{} needs a release version", d.id).into());
+        }
         p.slot = Some(self);
         Ok(())
     }
@@ -1011,6 +1199,13 @@ impl Provider {
             },
             settings: m.fields.map(|make| make()).unwrap_or_default(),
             library: None,
+            links: Default::default(),
+            provides: Default::default(),
+            yield_to: Default::default(),
+            modes: Default::default(),
+            resolved: Default::default(),
+            _old_conflict: (),
+            _privileges: (),
             supports: Supports::new(),
             claims: None,
             incumbent: false,
@@ -1029,26 +1224,48 @@ impl Provider {
         &self.descriptor.id
     }
 
+    /// True only for a process-local callback explicitly registered by the
+    /// embedding application. Deserializing a package cannot set this flag.
+    pub fn is_linked(&self) -> bool {
+        self.entry.is_some()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub(super) fn claimant(&self) -> Claimant<'_> {
+    pub(super) fn claimant(&self, claim: &str) -> Claimant<'_> {
         Claimant {
             id: &self.descriptor.id,
             version: self.descriptor.version.as_deref(),
             supports: &self.supports,
+            explicit: matches!(self.claims, Some(Declaration::Modes(_)))
+                || self.links.all().next().is_some(),
+            stackable: self.modes.get(claim) == Some(&Mode::Stackable),
+            dependencies: &self.resolved.ids,
+            incompatible: &self.resolved.incompatible,
             incumbent: self.incumbent,
         }
     }
 
     /// What it wants to control alone, unless its own switch is off.
     pub fn claims(&self, off: bool) -> Vec<String> {
-        match (self.slot, &self.claims) {
-            (Some(slot), None) if !off => slot.default_claims(),
-            (Some(_), Some(claims)) if !off => claims.clone(),
-            _ => vec![],
+        if off {
+            return Vec::new();
         }
+        self.modes
+            .keys()
+            .filter(|c| !self.resolved.yielded.contains_key(*c))
+            .cloned()
+            .collect()
+    }
+
+    pub fn imports(&self) -> &[Import] {
+        &self.resolved.imports
+    }
+
+    pub fn declared_claims(&self) -> Vec<String> {
+        self.modes.keys().cloned().collect()
     }
 
     /// `off` in the binding's own settings. A plain filter reads that itself.
@@ -1067,7 +1284,9 @@ fn wanted<'a>(
     let mut map = BTreeMap::<String, Vec<_>>::new();
     for (provider, claims) in all {
         for claim in claims {
-            map.entry(claim).or_default().push(provider.claimant());
+            map.entry(claim.clone())
+                .or_default()
+                .push(provider.claimant(&claim));
         }
     }
     map
@@ -1146,15 +1365,13 @@ pub(super) fn choices(
     prefs: &store::CoreSettings,
     picks: &Picks,
 ) -> Vec<claims::Choice> {
+    let providers = plan(providers, prefs, picks);
     let mut found = Vec::new();
     for slot in Slot::HOST.iter().chain(Slot::MEDIA) {
         let all = providers
             .iter()
-            .filter(|p| p.slot == Some(*slot))
-            .map(|p| {
-                let off = p.page(prefs).is_ok_and(|page| p.off(&page.config));
-                (p, p.claims(off))
-            })
+            .filter(|p| p.slot == Some(*slot) && p.resolved.available())
+            .map(|p| (p, p.claims(false)))
             .collect();
         found.extend(
             decide(*slot, all, picks)
@@ -1165,7 +1382,7 @@ pub(super) fn choices(
                 }),
         );
     }
-    found.extend(super::client_protocol::choices(providers, picks));
+    found.extend(super::client_protocol::choices(&providers, picks));
     found
 }
 
@@ -1231,6 +1448,8 @@ pub struct Preferences {
     manager: Manager,
     settings: Option<store::CoreSettings>,
     choices: Option<Picks>,
+    planned: Option<Vec<Provider>>,
+    checked_lock: bool,
 }
 
 impl Preferences {
@@ -1239,6 +1458,8 @@ impl Preferences {
             manager,
             settings: None,
             choices: None,
+            planned: None,
+            checked_lock: false,
         }
     }
 
@@ -1279,6 +1500,15 @@ impl Preferences {
 
     /// Everything that runs for a slot.
     pub fn arrange(&mut self, slot: Slot) -> Result<Arranged> {
+        if !self.checked_lock {
+            if let Some(dir) = Slot::Desktop.directory(&self.manager)? {
+                let lock = dir.join("plugins.lock.json");
+                if lock.try_exists()? {
+                    lock::verify(&inventory(&self.manager), &bounded_file(&lock, 512 * 1024)?)?;
+                }
+            }
+            self.checked_lock = true;
+        }
         let mut found = Vec::new();
         for provider in slot.all_beside_backend(&self.manager)? {
             let addon = provider.as_ref().is_ok_and(|p| !p.incumbent);
@@ -1311,12 +1541,55 @@ impl Preferences {
             !s.off() || s.provider.entry.is_none() && s.provider.incumbent && on == 0 && !overlay
         });
         let none = Picks::new();
-        Ok(settle(
-            slot,
-            found,
-            if on > 1 { self.picks()? } else { &none },
-        ))
+        let needs_plan = found
+            .iter()
+            .any(|s| s.provider.links.source.is_some() || s.provider.links.all().next().is_some());
+        if needs_plan {
+            if self.planned.is_none() {
+                if self.settings.is_none() {
+                    self.settings = Some(store::read_core(&self.manager)?);
+                }
+                self.picks()?;
+                self.planned = Some(plan(
+                    &inventory(&self.manager),
+                    self.settings.as_ref().unwrap(),
+                    self.choices.as_ref().unwrap(),
+                ));
+            }
+            for selection in &mut found {
+                let resolved = self
+                    .planned
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p.id() == selection.provider.id())
+                    .ok_or("plugin bindings changed during selection")?;
+                selection.provider.resolved = resolved.resolved.clone();
+            }
+        }
+        resolved_slot(slot, found, if on > 1 { self.picks()? } else { &none })
     }
+}
+
+fn resolved_slot(slot: Slot, mut found: Vec<Selection>, picks: &Picks) -> Result<Arranged> {
+    for s in &found {
+        if let Some(problem) = &s.provider.resolved.problem {
+            if !slot.is_extra() || s.provider.incumbent && slot.sharing() != Sharing::Shared {
+                return Err(problem.clone().into());
+            }
+            crate::incident::warn(
+                "plugin.dependency",
+                "Plugin unavailable",
+                problem,
+                "Continuing without this plugin",
+            );
+        }
+    }
+    found.retain(|s| {
+        s.provider.resolved.problem.is_none()
+            && (slot.sharing() != Sharing::Exclusive || !s.provider.claims(false).is_empty())
+    });
+    Ok(settle(slot, found, picks))
 }
 
 /// Decide each claim and put every plugin before the ones it runs.
@@ -1577,7 +1850,7 @@ mod tests {
             .unwrap_err();
         assert!(shared.to_string().contains(owner));
         assert!(manager.module("status", "core.video-filter").is_err());
-        assert!(manager.module("status", "moonlight.shadow-lift").is_err());
+        assert!(manager.module("status", "tsuki.shadow-lift").is_err());
     }
 
     #[test]
@@ -1647,7 +1920,7 @@ mod tests {
     }
 
     #[test]
-    fn claims_and_support_are_checked_against_the_contract() {
+    fn claims_support_and_dependencies_are_checked_against_the_contract() {
         let p = Package::new();
         let check = |file: &str, more: serde_json::Value| {
             p.add(file, more);
@@ -1658,7 +1931,7 @@ mod tests {
                 .find(|s| s.layout().0 == slot)
                 .unwrap()
                 .read(p.0.path(), name)
-                .map(|p| p.unwrap().claims)
+                .map(|p| p.unwrap().declared_claims())
         };
         use serde_json::json;
         assert_eq!(
@@ -1667,15 +1940,12 @@ mod tests {
                 json!({"claims":["picture.view","picture.place"]})
             )
             .unwrap()
-            .unwrap()
             .len(),
             2
         );
         // Keys have one spelling, whatever the author typed.
         assert_eq!(
-            check("desktop-input.a", json!({"claims":["input.key.f8"]}))
-                .unwrap()
-                .unwrap(),
+            check("desktop-input.a", json!({"claims":["input.key.f8"]})).unwrap(),
             ["input.key.F8"]
         );
         for (file, bad) in [
@@ -1711,6 +1981,26 @@ mod tests {
             (
                 "video-source.a",
                 json!({"supports":{"core.video-source.b":"*"}}),
+            ),
+            ("video-filter.a", json!({"conflicts":[]})),
+            (
+                "video-filter.a",
+                json!({"dependencies":{"https://github.com/org/dep":"latest"}}),
+            ),
+            // Nothing to share there.
+            (
+                "video-render.a",
+                json!({"claims":{"video-render":"stackable"}}),
+            ),
+            (
+                "video-source.a",
+                json!({"dependencies":{"core.video-source.b":"*"}}),
+            ),
+            ("video-filter.a", json!({"privileges":{"level":"root"}})),
+            ("video-filter.a", json!({"provides":{"tool":"1.0.0"}})),
+            (
+                "video-filter.a",
+                json!({"yieldTo":{"video-filter":"https://github.com/example/test"}}),
             ),
         ] {
             assert!(check(file, bad.clone()).is_err(), "{file} {bad}");
@@ -1989,5 +2279,287 @@ mod tests {
             bind(&id, "unknown/2", None);
             assert!(slot.resolve(tmp.path()).is_err());
         }
+    }
+
+    #[test]
+    fn isolated_viewers_report_staged_native_updates_and_never_return_a_scene_path() -> Result<()> {
+        let p = Package::new();
+        let manager = Manager::new(
+            "test.bundled",
+            "1.0.0",
+            crate::Paths {
+                private_data: None,
+                bundled_plugins: Some(p.0.path().to_owned()),
+            },
+        )?;
+        p.add("video-pacing", serde_json::json!({}));
+        p.add("launcher-ui", serde_json::json!({}));
+        fs::write(p.0.path().join("core.launcher-ui.rcc"), b"qres")?;
+        let isolated = manager.clone().with_bundled_providers_only(true);
+        assert!(!Slot::Pacing.updates_enabled(&isolated));
+        assert!(!isolated.requires_native_mode("client-protocol/1"));
+        assert!(!isolated.requires_native_mode("sdl-vk/1"));
+        assert!(isolated.requires_native_mode("client-input/1"));
+        assert!(isolated.module("launcher-path", "core.launcher-ui")?["path"].is_null());
+        let report = isolated.module("list", "")?;
+        let modules = report["modules"].as_array().unwrap();
+        assert_eq!(modules.len(), 2);
+        assert!(modules.iter().all(|m| m["requires_native_mode"] == true));
+        assert!(
+            manager.module("list", "")?["modules"][0]
+                .get("requires_native_mode")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_legacy_support_declaration_cannot_override_an_explicit_claim() {
+        use serde_json::json;
+        let p = Package::new();
+        p.add(
+            "video-pacing",
+            json!({"claims":{"video-pacing":"exclusive"}}),
+        );
+        p.add("video-pacing.filter", json!({"supports":{"core.vrr":"*"}}));
+        assert_eq!(p.arranged(Slot::Pacing, &[]).0, ["vrr"]);
+        assert_eq!(p.questions(Slot::Pacing, &[]).len(), 1);
+    }
+
+    #[test]
+    fn preferences_verify_the_lock_before_selecting_cross_slot_imports() -> Result<()> {
+        use serde_json::json;
+        let p = Package::new();
+        let data = tempfile::tempdir()?;
+        let manager = Manager::new(
+            "test.plugin.lock",
+            "1.0.0",
+            crate::Paths {
+                private_data: Some(data.path().to_owned()),
+                bundled_plugins: Some(p.0.path().to_owned()),
+            },
+        )?;
+        let source = "https://github.com/example/source";
+        p.add(
+            "video-source",
+            json!({"source":source, "provides":{"picture":"1.1.0"}}),
+        );
+        p.add("video-filter", json!({"dependencies":{source:"^1.9"}}));
+        let pins = release_lock(&manager, Some(&"a".repeat(40)))?;
+        assert_eq!(pins.len(), 1);
+        fs::write(
+            p.0.path().join("plugins.lock.json"),
+            serde_json::to_vec(&pins)?,
+        )?;
+        let selected = manager.preferences().arrange(Slot::VideoFilter)?;
+        let imported = selected.plugins[0].provider.imports();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].source, source);
+        assert_eq!(imported[0].provides["picture"], "1.1.0");
+        fs::write(&imported[0].path, b"changed")?;
+        assert!(manager.preferences().arrange(Slot::VideoFilter).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dependencies_do_not_override_an_exclusive_owner() {
+        use serde_json::json;
+        let p = Package::new();
+        let url = "https://github.com/Example/VRR";
+        p.add("video-pacing", json!({"source":url}));
+        p.add(
+            "video-pacing.steady",
+            json!({"optionalDependencies":{url:">=1.9, <2"},"claims":{"video-pacing":"stackable"}}),
+        );
+        assert_eq!(p.arranged(Slot::Pacing, &[]).0, ["vrr"]);
+        assert_eq!(
+            p.questions(Slot::Pacing, &[]),
+            [("video-pacing".into(), true, vec!["core.vrr".into()])]
+        );
+        p.add(
+            "video-pacing",
+            json!({"source":url,"claims":{"video-pacing":"stackable"}}),
+        );
+        let (order, chain) = p.arranged(Slot::Pacing, &[]);
+        assert_eq!(order, ["steady", "vrr"]);
+        assert_eq!(chain["video-pacing"], ["steady", "vrr"]);
+        assert!(p.questions(Slot::Pacing, &[]).is_empty());
+        p.add(
+            "video-pacing.steady",
+            json!({"optionalDependencies":{url:"^1"},"yieldTo":{"video-pacing":url}}),
+        );
+        assert_eq!(p.arranged(Slot::Pacing, &[]).0, ["vrr"]);
+        assert!(p.questions(Slot::Pacing, &[]).is_empty());
+        p.add("video-pacing", json!({"source":url,"version":"2.0.0"}));
+        assert_eq!(p.questions(Slot::Pacing, &[]).len(), 1);
+        let pick = [("video-pacing", "core.vrr.steady")];
+        assert_eq!(p.arranged(Slot::Pacing, &pick).0, ["steady"]);
+        assert_eq!(
+            p.questions(Slot::Pacing, &pick),
+            [("video-pacing".into(), false, vec!["core.vrr.steady".into()])]
+        );
+        // A renderer never runs twice.
+        p.add("video-render.a", json!({}));
+        p.add("video-render.b", json!({}));
+        assert!(p.arranged(Slot::Renderer, &[]).0.is_empty());
+        assert_eq!(
+            p.arranged(Slot::Renderer, &[("video-render", "core.video-render.b")])
+                .0,
+            ["b"]
+        );
+    }
+
+    #[test]
+    fn a_release_lock_covers_identity_and_artifact() -> Result<()> {
+        let p = Package::new();
+        p.add(
+            "video-filter",
+            serde_json::json!({"source":"https://github.com/test/filter","commit":"1".repeat(40)}),
+        );
+        let all = vec![Slot::VideoFilter.resolve(p.0.path())?.unwrap()];
+        let bytes = serde_json::to_vec(&lock::generate(&all, None, None)?)?;
+        lock::verify(&all, &bytes)?;
+        assert!(lock::verify(&[], &bytes).is_err());
+        assert!(lock::verify(&all, b"{}").is_err());
+        fs::write(all[0].path(), b"changed")?;
+        assert!(lock::verify(&all, &bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_plugin_cannot_displace_its_required_provider() -> Result<()> {
+        let tmp = Package::new();
+        let url = "https://github.com/example/owner";
+        tmp.add("video-pacing", serde_json::json!({"source":url}));
+        tmp.add(
+            "video-pacing.other",
+            serde_json::json!({"dependencies":{url:"^1"}}),
+        );
+        tmp.add(
+            "desktop-input.keys",
+            serde_json::json!({"optionalDependencies":{"https://github.com/other/tool":"^2"}}),
+        );
+        let mut providers = Slot::Pacing
+            .resolve_all(tmp.0.path())?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        providers.extend(
+            Slot::Desktop
+                .resolve_all(tmp.0.path())?
+                .into_iter()
+                .flatten(),
+        );
+        let picks = Picks::from([("video-pacing".into(), "core.vrr.other".into())]);
+        let result = plan(&providers, &Default::default(), &picks);
+        for p in result {
+            assert_eq!(
+                p.resolved.available(),
+                p.id() != "core.vrr.other",
+                "{}",
+                p.id()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn operation_modes_and_dependency_cycles() {
+        use serde_json::json;
+        let p = Package::new();
+        // A remapper of all input, and two that each improve half of it.
+        p.add("desktop-input", json!({"source":"https://github.com/example/input",
+            "claims":{"input.keys":"stackable","input.mouse":"stackable","input.touch":"exclusive"}}));
+        p.add("desktop-input.keys", json!({"claims":{"input.keys":"stackable"},"optionalDependencies":{"https://github.com/example/input":"*"}}));
+        p.add("desktop-input.mouse", json!({"claims":{"input.mouse":"stackable"},"optionalDependencies":{"https://github.com/example/input":"*"}}));
+        p.add("desktop-input.watch", json!({"claims":[]}));
+        p.add("desktop-input.hot", json!({"claims":["input.key.F8"]}));
+        let (order, chain) = p.arranged(Slot::Desktop, &[]);
+        assert_eq!(order.len(), 5);
+        let at = |id: &str| order.iter().position(|i| i == id).unwrap();
+        assert!(at("keys") < at("desktop-input") && at("mouse") < at("desktop-input"));
+        let chain = |c: &str| chain.get(c).map(|c| c.join(" ")).unwrap_or_default();
+        assert_eq!(
+            [
+                chain("input.keys"),
+                chain("input.mouse"),
+                chain("input.touch"),
+                chain("input.key.F8")
+            ],
+            [
+                "keys desktop-input",
+                "mouse desktop-input",
+                "desktop-input",
+                "hot"
+            ]
+        );
+        assert!(p.questions(Slot::Desktop, &[]).is_empty());
+
+        // Losing the keyboard leaves the mouse alone.
+        p.add(
+            "desktop-input.other",
+            json!({"claims":["input.keys","input.touch"]}),
+        );
+        let pick = [
+            ("input.keys", "core.desktop-input.other"),
+            ("input.touch", "core.desktop-input"),
+        ];
+        let (order, chain) = p.arranged(Slot::Desktop, &pick);
+        assert_eq!(
+            (
+                chain["input.keys"].join(" "),
+                chain["input.mouse"].join(" "),
+                chain["input.touch"].join(" ")
+            ),
+            (
+                "other".into(),
+                "mouse desktop-input".into(),
+                "desktop-input".into()
+            )
+        );
+        assert!(!order.contains(&"keys".to_string()));
+        assert_eq!(p.questions(Slot::Desktop, &[]).len(), 2);
+
+        // Zoom and split screen never meet. Half a picture plugin does not run,
+        // and once it is out it is not in anyone's way.
+        p.add("video-draw.menu", json!({}));
+        p.add("video-draw.zoom", json!({"claims":["picture.view"]}));
+        p.add("video-draw.split", json!({"claims":["picture.place"]}));
+        assert!(p.questions(Slot::VideoDraw, &[]).is_empty());
+        assert_eq!(p.arranged(Slot::VideoDraw, &[]).0.len(), 3);
+        p.add(
+            "video-draw.both",
+            json!({"claims":["picture.view","picture.place"]}),
+        );
+        assert_eq!(p.arranged(Slot::VideoDraw, &[]).0, ["menu"]);
+        assert_eq!(p.questions(Slot::VideoDraw, &[]).len(), 2);
+        let pick = [("picture.view", "core.video-draw.zoom")];
+        let (mut order, _) = p.arranged(Slot::VideoDraw, &pick);
+        order.sort();
+        assert_eq!(order, ["menu", "split", "zoom"]);
+        assert_eq!(
+            p.questions(Slot::VideoDraw, &pick)
+                .iter()
+                .filter(|q| q.1)
+                .count(),
+            0
+        );
+
+        // A dependency cycle never silently changes which input is forwarded.
+        let p = Package::new();
+        for (a, b) in [("a", "b"), ("b", "a")] {
+            p.add(
+                &format!("desktop-input.{a}"),
+                json!({"source":format!("https://github.com/example/{a}"),
+                "dependencies":{format!("https://github.com/example/{b}"):"*"}}),
+            );
+        }
+        assert!(
+            Slot::Desktop
+                .arranged(p.0.path(), &[])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("cycle")
+        );
     }
 }

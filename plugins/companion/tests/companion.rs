@@ -6,7 +6,7 @@ use streaming_plugins::{Manager, Paths, Result, repository::OFFICIAL};
 const TOOL: &str = env!("CARGO_BIN_EXE_streaming-plugin-manager");
 const ID: &str = "org.example.companion";
 const VERSION: &str = "1.0.0";
-const FILTER: &str = "moonlight.shadow-lift";
+const FILTER: &str = "tsuki.shadow-lift";
 
 #[test]
 fn cli_reuses_library_and_requires_an_explicit_identity() -> Result<()> {
@@ -81,6 +81,15 @@ fn cli_reuses_library_and_requires_an_explicit_identity() -> Result<()> {
         Ok(last)
     };
     assert_eq!(run(&["state"])?["state"], manager.state()?);
+    // The full command, including the reviewed pin, must fit through the ABI.
+    let reply = run(&[
+        "install-release",
+        "relative.zip",
+        "zip",
+        &"0".repeat(64),
+        FILTER,
+    ])?;
+    assert_eq!(reply["code"], "invalid_package");
     assert_eq!(run(&["install", OFFICIAL, FILTER])?["ok"], true);
     let enabled = manager.set_enabled(FILTER, true)?;
     assert_eq!(run(&["state"])?["state"], enabled);

@@ -101,7 +101,7 @@ Run management calls away from the frame loop.
 | Inspect a publisher | `preview ADDRESS` |
 | Approve a reviewed fingerprint | `trust ADDRESS FINGERPRINT` |
 | Refresh or remove a repository | `refresh ADDRESS`, `remove-repo ADDRESS` |
-| Install a signed operation | `install moonlight:collection moonlight.shadow-lift` |
+| Install a signed operation | `install tsuki:collection tsuki.shadow-lift` |
 | Toggle, update or remove it | `enable ID`, `disable ID`, `update ID`, `uninstall ID` |
 | Save overrides or restore defaults | `save-settings OWNER REVISION JSON` |
 | Resolve a conflict | `choose CLAIM PROVIDER_ID` |

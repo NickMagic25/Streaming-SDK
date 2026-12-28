@@ -1,9 +1,9 @@
 //! SDL is already shipped with the viewer. Use its mapped buttons (south, east,
 //! west and north are positional) and let the existing GameStream sink present player one.
-use super::{Contact, Family, Pad, Sample, Touchpad};
+use super::{Contact, Family, Pad, Sample, TOUCHPAD_CLICK, Touchpad};
 use sdl3::sys::{gamepad::*, hints::*, init::*, joystick::*, power::*, sensor::*};
 use std::ptr::NonNull;
-use streaming_input::sdl::{MoonlightGamepad, SdlGamepad, SdlModel};
+use streaming_input::sdl::{SdlGamepad, SdlModel};
 
 #[cfg(sdl_controllers)]
 unsafe extern "C" {
@@ -18,7 +18,16 @@ unsafe extern "C" {
     fn ml_pad_motion_rate(kind: u8) -> u16;
 }
 
+#[cfg(target_os = "linux")]
+mod deck_poll;
+#[cfg(target_os = "linux")]
+mod linux_touch;
+
 struct Controller {
+    #[cfg(target_os = "linux")]
+    raw_touch: Option<linux_touch::Reader>,
+    #[cfg(target_os = "linux")]
+    retry_touch: Option<std::time::Instant>,
     id: SDL_JoystickID,
     handle: NonNull<SDL_Gamepad>,
     model: SdlModel,
@@ -109,32 +118,129 @@ fn identity(model: SdlModel) -> (Family, &'static str) {
     }
 }
 
+// These indices define the order of physical positions in sdl-gamepad/1.
+// Only SDL owns the devices. The worker selects a primary and maps controls
+// from anonymous controller classes whenever the topology changes.
+const BUTTONS: [SDL_GamepadButton; 15] = [
+    SDL_GAMEPAD_BUTTON_SOUTH,
+    SDL_GAMEPAD_BUTTON_EAST,
+    SDL_GAMEPAD_BUTTON_WEST,
+    SDL_GAMEPAD_BUTTON_NORTH,
+    SDL_GAMEPAD_BUTTON_BACK,
+    SDL_GAMEPAD_BUTTON_START,
+    SDL_GAMEPAD_BUTTON_LEFT_STICK,
+    SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+    SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+    SDL_GAMEPAD_BUTTON_DPAD_UP,
+    SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+    SDL_GAMEPAD_BUTTON_DPAD_LEFT,
+    SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
+    SDL_GAMEPAD_BUTTON_TOUCHPAD,
+];
+
+struct Mapping {
+    classes: Vec<u8>,
+    primary: usize,
+    invert: u8,
+    buttons: [u32; BUTTONS.len()],
+    triggers: Vec<u16>,
+}
+
+impl Mapping {
+    const LENGTH: usize = 5 + BUTTONS.len() + 255 * 2;
+
+    fn decode(classes: Vec<u8>, reply: &[u8]) -> Option<Self> {
+        if reply.len() != Self::LENGTH {
+            return None;
+        }
+        let primary = u32::from_le_bytes(reply[..4].try_into().ok()?) as usize;
+        let invert = reply[4];
+        if primary >= classes.len() || invert & !0xf != 0 {
+            return None;
+        }
+        let (positions, edges) = reply[5..].split_at(BUTTONS.len());
+        let mut buttons = [0u32; BUTTONS.len()];
+        for (mask, &bit) in buttons.iter_mut().zip(positions) {
+            *mask = 1u32.checked_shl(bit.into())?;
+        }
+        // Require a bijection and keep the physical disconnect chord local.
+        // A map must not move Start, Back or either shoulder to another key.
+        if buttons.iter().fold(0, |all, bit| all | bit)
+            != (super::STANDARD_BUTTONS | TOUCHPAD_CLICK)
+            || buttons[4..6] != [0x0020, 0x0010]
+            || buttons[8..10] != [0x0100, 0x0200]
+        {
+            return None;
+        }
+        let triggers: Vec<_> = edges
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        if triggers[0] == 0
+            || triggers[254] > i16::MAX as u16
+            || triggers.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        Some(Self {
+            classes,
+            primary,
+            invert,
+            buttons,
+            triggers,
+        })
+    }
+
+    fn apply(&self, sample: SdlGamepad) -> Pad {
+        // Preserve SDK mappings for paddles and miscellaneous buttons that
+        // are outside the worker's fixed vocabulary.
+        let mut buttons = sample.moonlight().buttons & !(super::STANDARD_BUTTONS | TOUCHPAD_CLICK);
+        for (button, bit) in BUTTONS.into_iter().zip(self.buttons) {
+            if sample.buttons & (1 << button.0) != 0 {
+                buttons |= bit;
+            }
+        }
+        let [lx, ly, rx, ry, lt, rt] = sample.axes;
+        Pad {
+            buttons,
+            lt: self.trigger(lt),
+            rt: self.trigger(rt),
+            lx: self.stick(0, lx),
+            ly: self.stick(1, ly),
+            rx: self.stick(2, rx),
+            ry: self.stick(3, ry),
+        }
+    }
+
+    fn trigger(&self, value: i16) -> u8 {
+        self.triggers
+            .partition_point(|edge| *edge <= value.max(0) as u16) as u8
+    }
+
+    fn stick(&self, axis: u8, value: i16) -> i16 {
+        if self.invert & (1 << axis) != 0 {
+            value.saturating_neg()
+        } else {
+            value
+        }
+    }
+}
+
 // Use the same selection for capability discovery and polling. Guide is local
 // to the viewer. Applications using SdlGamepad directly can still forward it.
 fn mapped_buttons(mut include: impl FnMut(SDL_GamepadButton) -> bool) -> u32 {
     let mut bits = 0;
-    for button in [
-        SDL_GAMEPAD_BUTTON_DPAD_UP,
-        SDL_GAMEPAD_BUTTON_DPAD_DOWN,
-        SDL_GAMEPAD_BUTTON_DPAD_LEFT,
-        SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
-        SDL_GAMEPAD_BUTTON_START,
-        SDL_GAMEPAD_BUTTON_BACK,
-        SDL_GAMEPAD_BUTTON_LEFT_STICK,
-        SDL_GAMEPAD_BUTTON_RIGHT_STICK,
-        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
-        SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
-        SDL_GAMEPAD_BUTTON_SOUTH,
-        SDL_GAMEPAD_BUTTON_EAST,
-        SDL_GAMEPAD_BUTTON_WEST,
-        SDL_GAMEPAD_BUTTON_NORTH,
-        SDL_GAMEPAD_BUTTON_TOUCHPAD,
+    for button in BUTTONS.into_iter().chain([
         SDL_GAMEPAD_BUTTON_MISC1,
         SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,
         SDL_GAMEPAD_BUTTON_LEFT_PADDLE1,
         SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,
         SDL_GAMEPAD_BUTTON_LEFT_PADDLE2,
-    ] {
+    ]) {
         if include(button) {
             bits |= 1 << button.0;
         }
@@ -143,7 +249,16 @@ fn mapped_buttons(mut include: impl FnMut(SDL_GamepadButton) -> bool) -> u32 {
 }
 
 impl Controller {
-    fn read(&self) -> Pad {
+    fn class(&self) -> u8 {
+        match self.model {
+            SdlModel::DualSense => 3,
+            SdlModel::DualShock3 | SdlModel::DualShock4 => 1,
+            // Steam and Nintendo pads have the same selection priority.
+            SdlModel::SwitchPro | SdlModel::JoyCon | SdlModel::Steam => 2,
+            _ => 0,
+        }
+    }
+    fn read(&self, map: &Mapping) -> Pad {
         let handle = self.handle.as_ptr();
         let mut sample = SdlGamepad::default();
         // SAFETY: the handle remains open and SDL's joystick lock keeps the sample coherent.
@@ -157,20 +272,7 @@ impl Controller {
             axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
             axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER),
         ];
-        let MoonlightGamepad {
-            buttons,
-            triggers: [lt, rt],
-            sticks: [lx, ly, rx, ry],
-        } = sample.moonlight();
-        Pad {
-            buttons,
-            lt,
-            rt,
-            lx,
-            ly,
-            rx,
-            ry,
-        }
+        map.apply(sample)
     }
     fn touchpad(&self, index: i32) -> Option<Touchpad> {
         let handle = self.handle.as_ptr();
@@ -252,6 +354,9 @@ fn gamepads() -> Vec<SDL_JoystickID> {
 
 pub struct Pads {
     controllers: Vec<Controller>,
+    mapping: Option<Mapping>,
+    #[cfg(target_os = "linux")]
+    poll: Option<deck_poll::Poll>,
     #[cfg(sdl_controllers)]
     selected: Option<SDL_JoystickID>,
 }
@@ -288,23 +393,49 @@ impl Pads {
         }
         Ok(Self {
             controllers: Vec::new(),
+            mapping: None,
+            #[cfg(target_os = "linux")]
+            poll: None,
             #[cfg(sdl_controllers)]
             selected: None,
         })
     }
 
-    pub fn read(&mut self) -> (Sample, Option<&'static str>) {
+    pub fn read(&mut self) -> crate::control::Result<(Sample, Option<&'static str>)> {
         self.read_matching(|_| true)
+    }
+
+    pub(super) fn updating(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(poll) = &self.poll {
+            return poll.pending;
+        }
+        false
     }
 
     fn read_matching(
         &mut self,
         matches: impl Fn(SDL_JoystickID) -> bool,
-    ) -> (Sample, Option<&'static str>) {
+    ) -> crate::control::Result<(Sample, Option<&'static str>)> {
         // SAFETY: the subsystem is live; update cached state and discover
         // hotplug explicitly. Lock the device list across enumeration and open.
-        unsafe { SDL_UpdateGamepads() };
-        let lock = JoystickLock::acquire();
+        #[cfg(target_os = "linux")]
+        if let Some(poll) = &mut self.poll {
+            match poll.ready() {
+                Some(false) => return Ok(poll.previous),
+                Some(true) => (),
+                None => self.poll = None,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.poll.is_none() {
+            unsafe { SDL_UpdateGamepads() };
+        }
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            SDL_UpdateGamepads()
+        };
+        let mut lock = JoystickLock::acquire();
         // Retiring feedback can join the PCM worker, which may be using SDL.
         let retired: Vec<_> = self
             .controllers
@@ -317,6 +448,15 @@ impl Pads {
                 continue;
             }
             if let Some(handle) = NonNull::new(unsafe { SDL_OpenGamepad(id) }) {
+                #[cfg(target_os = "linux")]
+                if self.poll.is_none()
+                    && unsafe {
+                        SDL_GetGamepadVendor(handle.as_ptr()) == 0x28de
+                            && SDL_GetGamepadProduct(handle.as_ptr()) == 0x1205
+                    }
+                {
+                    self.poll = deck_poll::Poll::open();
+                }
                 let model = unsafe {
                     SdlModel::from_sdl3(
                         SDL_GetGamepadType(handle.as_ptr()).0,
@@ -339,6 +479,10 @@ impl Pads {
                 self.controllers.push(Controller {
                     id,
                     handle,
+                    #[cfg(target_os = "linux")]
+                    raw_touch: None,
+                    #[cfg(target_os = "linux")]
+                    retry_touch: None,
                     model,
                     #[cfg(sdl_controllers)]
                     supported_buttons,
@@ -347,25 +491,43 @@ impl Pads {
                 });
             }
         }
+        if self.controllers.is_empty() {
+            self.mapping = None;
+        } else if self.mapping.as_ref().is_none_or(|map| {
+            !self
+                .controllers
+                .iter()
+                .map(Controller::class)
+                .eq(map.classes.iter().copied())
+        }) {
+            // Never block the SDL event and audio threads while starting a
+            // worker. The open handles remain owned by this event thread.
+            drop(lock);
+            let classes: Vec<_> = self.controllers.iter().map(Controller::class).collect();
+            let mut request = b"sdl-gamepad/1".to_vec();
+            request.extend_from_slice(&classes);
+            let response = crate::plugins::sdk_worker::Builtin::new(Self::MODULE.id)?
+                .request(&request, Mapping::LENGTH)?;
+            self.mapping = Some(
+                Mapping::decode(classes, &response)
+                    .ok_or("invalid SDL gamepad mapping from worker")?,
+            );
+            lock = JoystickLock::acquire();
+        }
+
         let mut sample = Sample::default();
-        // Prefer identifiable PlayStation/Nintendo/Steam pads over an idle
-        // built-in Xbox-style pad. Keep the first pad within each tier.
         let mut selected = None;
         #[cfg(sdl_controllers)]
         {
             self.selected = None;
         }
-        let mut priority = 0;
-        for pad in &self.controllers {
-            let (family, label) = identity(pad.model);
-            let rank = match family {
-                Family::PlayStation if pad.model == SdlModel::DualSense => 3,
-                Family::PlayStation | Family::Nintendo | Family::Steam => 2,
-                _ => 1,
-            };
-            let prefer = rank > priority;
-            sample.add(pad.read(), family, prefer);
-            if selected.is_none() || prefer {
+        if let Some(map) = &self.mapping {
+            for (index, pad) in self.controllers.iter_mut().enumerate() {
+                let (family, label) = identity(pad.model);
+                sample.add(pad.read(map), family, index == map.primary);
+                if index != map.primary {
+                    continue;
+                }
                 sample.touchpad = match family {
                     Family::PlayStation | Family::Steam => pad.touchpad(0),
                     _ => None,
@@ -375,21 +537,58 @@ impl Pads {
                 } else {
                     None
                 };
+                #[cfg(target_os = "linux")]
+                if pad.model == SdlModel::DualSense {
+                    // evdev can appear before its sibling hidraw node is readable.
+                    let now = std::time::Instant::now();
+                    if pad.raw_touch.is_none()
+                        && sample.touchpad.is_none()
+                        && pad.retry_touch.is_none_or(|next| now >= next)
+                    {
+                        pad.raw_touch = linux_touch::Reader::open(pad.handle);
+                        if pad.raw_touch.is_none() && pad.retry_touch.is_none() {
+                            eprintln!(
+                                "[input] DualSense touch unavailable, retrying while connected"
+                            );
+                        }
+                        pad.retry_touch = Some(now + std::time::Duration::from_secs(1));
+                    }
+                    if let Some(reader) = &mut pad.raw_touch {
+                        if let Some((click, surface)) = reader.sample(pad.id.0 as i32) {
+                            sample.touchpad = Some(surface);
+                            if click {
+                                sample.primary.get_or_insert_default().buttons |= TOUCHPAD_CLICK;
+                            }
+                        } else {
+                            pad.raw_touch = None;
+                            pad.retry_touch = None;
+                        }
+                    }
+                }
                 selected = Some(label);
                 #[cfg(sdl_controllers)]
                 {
                     self.selected = Some(pad.id);
                 }
-                priority = rank;
             }
         }
         drop(lock);
         drop(retired);
-        (sample, selected)
+        #[cfg(target_os = "linux")]
+        if let Some(poll) = &mut self.poll {
+            poll.previous = (sample, selected);
+        }
+        Ok((sample, selected))
     }
 
     #[cfg(sdl_controllers)]
     pub fn feedback(&mut self) -> super::Feedback {
+        #[cfg(target_os = "linux")]
+        if let Some(poll) = &self.poll
+            && poll.pending
+        {
+            return poll.previous.0.feedback;
+        }
         let selected = self
             .controllers
             .iter_mut()
@@ -417,12 +616,18 @@ impl Pads {
             let state = unsafe { SDL_GetGamepadPowerInfo(handle, &mut percent) };
             result.battery = Some(battery(state, percent));
         }
+        #[cfg(target_os = "linux")]
+        if let Some(poll) = &mut self.poll {
+            poll.previous.0.feedback = result;
+        }
         result
     }
 }
 
 impl Drop for Pads {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        drop(self.poll.take());
         #[cfg(sdl_controllers)]
         unsafe {
             ml_pad_feedback_reset()
@@ -436,6 +641,47 @@ impl Drop for Pads {
 mod tests {
     use super::*;
 
+    #[test]
+    fn controller_broker_rejects_invalid_worker_mappings() {
+        let good = crate::plugins::sdk_worker::Builtin::new("core.sdl-gamepad")
+            .unwrap()
+            .request(b"sdl-gamepad/1\x00\x03", Mapping::LENGTH)
+            .unwrap();
+        let decode = |bytes: &[u8]| Mapping::decode(vec![0, 3], bytes);
+        let map = decode(&good).unwrap();
+        assert_eq!(map.primary, 1);
+        assert_eq!(map.trigger(-1), 0);
+        assert_eq!(map.trigger(32767), 255);
+        assert_eq!(map.stick(1, i16::MIN), i16::MAX);
+        for raw in [i16::MIN, -1, 0, 1, i16::MAX] {
+            let pressed = SdlGamepad {
+                axes: [raw; 6],
+                ..Default::default()
+            };
+            let state = map.apply(pressed);
+            let expected = pressed.moonlight();
+            assert_eq!([state.lx, state.ly, state.rx, state.ry], expected.sticks);
+            assert_eq!([state.lt, state.rt], expected.triggers);
+        }
+        assert!(decode(&good[1..]).is_none());
+        let mut changed_chord = good.clone();
+        changed_chord.swap(5, 5 + 4); // A exchanged with Back
+        assert!(decode(&changed_chord).is_none());
+        for (field, invalid) in [
+            (0, 2),
+            (4, 16),
+            (5, 32),
+            (5, good[6]),
+            (20, 0),
+            (22, 1),
+            (Mapping::LENGTH - 1, 255),
+        ] {
+            let mut reply = good.clone();
+            reply[field] = invalid;
+            assert!(decode(&reply).is_none(), "field {field}");
+        }
+    }
+
     struct VirtualPad {
         id: SDL_JoystickID,
         handle: *mut SDL_Joystick,
@@ -443,20 +689,26 @@ mod tests {
 
     impl VirtualPad {
         fn attach(dualsense: bool) -> Self {
+            if dualsense {
+                Self::with_ids(0x054c, 0x0ce6)
+            } else {
+                Self::with_ids(0, 0)
+            }
+        }
+
+        fn with_ids(vendor: u16, product: u16) -> Self {
             let mut desc = SDL_VirtualJoystickDesc::new();
             desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
             desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
             desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
-            desc.name = if dualsense {
+            desc.name = if vendor == 0x054c {
                 c"Fixture DualSense"
             } else {
                 c"Fixture handheld"
             }
             .as_ptr();
-            if dualsense {
-                desc.vendor_id = 0x054c;
-                desc.product_id = 0x0ce6;
-            }
+            desc.vendor_id = vendor;
+            desc.product_id = product;
             let _lock = JoystickLock::acquire();
             let id = unsafe { SDL_AttachVirtualJoystick(&desc) };
             assert!(id.0 != 0);
@@ -560,6 +812,11 @@ mod tests {
 
     #[test]
     fn viewer_maps_extended_controls_and_reserves_guide() {
+        let reply = crate::plugins::sdk_worker::Builtin::new("core.sdl-gamepad")
+            .unwrap()
+            .request(b"sdl-gamepad/1\x00", Mapping::LENGTH)
+            .unwrap();
+        let map = Mapping::decode(vec![0], &reply).unwrap();
         for (button, expected) in [
             (SDL_GAMEPAD_BUTTON_GUIDE, 0),
             (SDL_GAMEPAD_BUTTON_MISC1, 0x20_0000),
@@ -574,6 +831,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(sample.moonlight().buttons, expected);
+            assert_eq!(map.apply(sample).buttons, expected);
         }
     }
 
@@ -598,9 +856,11 @@ mod tests {
     #[cfg_attr(not(target_os = "android"), test)]
     fn maps_dualsense_and_switches_player_one_on_hotplug() {
         let mut capture = Pads::open().unwrap();
+        #[cfg(target_os = "linux")]
+        deck_poll::check_stalled_update(&mut capture);
         let handheld = VirtualPad::attach(false);
         handheld.press(SDL_GAMEPAD_BUTTON_EAST);
-        let (sample, label) = capture.read_matching(|id| id == handheld.id);
+        let (sample, label) = capture.read_matching(|id| id == handheld.id).unwrap();
         assert_eq!(label, Some("SDL mapped gamepad"));
         assert_eq!(sample.primary.unwrap().buttons, 0x2000);
 
@@ -608,7 +868,10 @@ mod tests {
         let dualsense_id = dualsense.id;
         let handheld_id = handheld.id;
         let matches = |id| id == handheld_id || id == dualsense_id;
-        assert_eq!(capture.read_matching(matches).1, Some("SDL DualSense"));
+        assert_eq!(
+            capture.read_matching(matches).unwrap().1,
+            Some("SDL DualSense")
+        );
         dualsense.press(SDL_GAMEPAD_BUTTON_SOUTH);
         dualsense.press(SDL_GAMEPAD_BUTTON_DPAD_UP);
         dualsense.axis(SDL_GAMEPAD_AXIS_LEFTX, -12000);
@@ -617,7 +880,7 @@ mod tests {
         dualsense.axis(SDL_GAMEPAD_AXIS_RIGHTY, 30000);
         dualsense.axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0); // halfway on virtual raw axis
         dualsense.axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, i16::MAX);
-        let (sample, label) = capture.read_matching(matches);
+        let (sample, label) = capture.read_matching(matches).unwrap();
         assert_eq!(label, Some("SDL DualSense"));
         assert_eq!(
             sample.primary,
@@ -642,21 +905,42 @@ mod tests {
         ] {
             handheld.press(button);
         }
-        assert!(capture.read_matching(matches).0.disconnect); // non-primary pad
+        assert!(capture.read_matching(matches).unwrap().0.disconnect); // non-primary pad
         drop(dualsense);
-        let (sample, label) = capture.read_matching(matches);
+        let (sample, label) = capture.read_matching(matches).unwrap();
         assert_eq!(label, Some("SDL mapped gamepad"));
         assert_eq!(sample.primary.unwrap().buttons, 0x2330);
         assert_eq!(sample.family, Family::Unknown);
         drop(handheld);
         // No attached handles remain, even after SDL updates its device list.
-        assert!(capture.read_matching(matches).0.primary.is_none());
+        assert!(capture.read_matching(matches).unwrap().0.primary.is_none());
 
         let reconnected = VirtualPad::attach(true);
         assert_ne!(reconnected.id, dualsense_id);
         reconnected.press(SDL_GAMEPAD_BUTTON_NORTH);
-        let (sample, label) = capture.read_matching(|id| id == reconnected.id);
+        let (sample, label) = capture.read_matching(|id| id == reconnected.id).unwrap();
         assert_eq!(label, Some("SDL DualSense"));
         assert_eq!(sample.primary.unwrap().buttons, 0x8000);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(capture.poll.is_none());
+            let deck = VirtualPad::with_ids(0x28de, 0x1205);
+            let reconnected_id = reconnected.id;
+            let matches = |id| id == deck.id || id == reconnected_id;
+            assert_eq!(capture.read_matching(matches).unwrap().1, Some(DUALSENSE));
+            assert!(capture.poll.is_some());
+            drop(reconnected);
+            deck.press(SDL_GAMEPAD_BUTTON_SOUTH);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let (sample, name) = capture.read_matching(matches).unwrap();
+                if name != Some(DUALSENSE) {
+                    assert_eq!(sample.primary.unwrap().buttons, 0x1000);
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        }
     }
 }

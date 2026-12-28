@@ -41,6 +41,14 @@ To validate a layout before playback, pass its JSON bytes to [`timing.layout.par
 | `independent_flip_interval`, `flip_minus_target` | Display intervals and signed deviations from scheduled targets |
 | `buffer_busy_skips` | Windows composition buffer starvation, unavailable on Linux |
 
+For a hosted viewer, `stream_stats` uses the remote client’s network report while it is fresh. This avoids presenting local loopback latency as the remote round trip. After three seconds without a report, the viewer returns to local network measurements. Decode and rendering times describe the viewer itself.
+
+## Interpreting the VRR budget
+
+The CLI accepts a fixed allowance in whole milliseconds from 1 to 50. For example, `--vrr=1,8ms,9950,120,500,1` enables VRR with an 8 ms allowance, a 99.50% target, 120 seconds of history, 500 µs tolerance and smoothing enabled. A bare number in the second field is still measured in thousandths of a source frame. The [pacing API](../client/include/pacing_provider.h) uses `M7_FIXED_BUFFER_TIME` for a fixed budget and receives the equivalent frame-relative value at the negotiated rate.
+
+On timed Vulkan FIFO under Wayland, the controller limits the 95th percentile of estimated added delay over five seconds of matched originals. The compact HUD shows the median of those estimates. Individual holds can exceed the allowance. A higher allowance can therefore produce the same displayed median for a smooth stream.
+
 ## Feed
 
 On `viewer`, call `timing.snapshot` with one JSON record at a time. Rust can deserialize the reply as [`streaming_sdk::presentation::timing_feed::TimingSnapshot`](../abi/bindings/rust/src/presentation/timing_types.rs) with the default `json` feature. Check for `presentation-timing/1` and preserve 64-bit counters. Compare only within one session and epoch. The writer creates a new file, drops snapshots under pressure and writes at most four per second up to 64 MiB.

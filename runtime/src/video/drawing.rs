@@ -336,10 +336,28 @@ mod tests {
     use crate::plugins::packaged::{EFFECT, PLACE, Slot, VIEW};
     use std::path::Path;
 
-    fn add(root: &Path, name: &str, claims: &[&str], supports: &str, build: &[&str]) {
+    fn add(
+        root: &Path,
+        name: &str,
+        claims: &[&str],
+        supports: &str,
+        build: &[&str],
+        dependencies: bool,
+    ) {
         let mut binding = serde_json::json!({"id":format!("core.video-draw.{name}"), "name":name, "version":"1.0.0",
             "contract":"video-draw/2", "claims":claims});
-        if !supports.is_empty() {
+        if dependencies {
+            binding["source"] = serde_json::json!(format!("https://github.com/example/{name}"));
+            binding["claims"] = claims
+                .iter()
+                .map(|key| (key.to_string(), serde_json::json!("stackable")))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            if !supports.is_empty() {
+                binding["optionalDependencies"] =
+                    serde_json::json!({format!("https://github.com/example/{supports}"):"^1"});
+            }
+        } else if !supports.is_empty() {
             binding["supports"] = serde_json::json!({format!("core.video-draw.{supports}"):"^1"});
         }
         std::fs::write(
@@ -373,6 +391,18 @@ mod tests {
     /// The stage is a stand-in here. draw_stage_warp.c has the real one.
     #[test]
     fn reports_go_back_to_the_plugin_they_came_from() -> Result<()> {
+        exercise_draw(false)
+    }
+
+    #[test]
+    fn draw_claims_with_optional_dependencies_preserve_layer_ownership() -> Result<()> {
+        exercise_draw(true)
+    }
+
+    fn exercise_draw(dependencies: bool) -> Result<()> {
+        let add = |root: &Path, name: &str, claims: &[&str], supports: &str, build: &[&str]| {
+            add(root, name, claims, supports, build, dependencies)
+        };
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         add(root, "badge", &[], "", &["-DLAYER"]);

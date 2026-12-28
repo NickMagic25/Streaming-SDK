@@ -34,9 +34,16 @@ pub struct FixtureOptions {
     pub post_process: Option<PostProcess>,
 }
 
+// CLI diagnostics stay separate from the stable embedding options.
+pub(crate) struct FixtureCli<'a> {
+    selection: plugins::Selection<'a>,
+    absolute_pacing: bool,
+}
+
 impl FixtureOptions {
-    pub(crate) fn cli<'a>(flags: &[&'a str]) -> Result<(Self, plugins::Selection<'a>)> {
+    pub(crate) fn cli<'a>(flags: &[&'a str]) -> Result<(Self, FixtureCli<'a>)> {
         let mut request = Self::default();
+        let mut absolute_pacing = false;
         let mut selection = plugins::Selection::default();
         for &flag in flags {
             if selection.accept(flag)? {
@@ -58,6 +65,7 @@ impl FixtureOptions {
                 {
                     request.decoder = Some(DecoderPolicy::parse(value)?)
                 }
+                "--absolute-pacing" if !absolute_pacing => absolute_pacing = true,
                 "--overlay" if !request.overlay => request.overlay = true,
                 "--wayland-feedback" if !request.wayland_feedback => {
                     request.wayland_feedback = true
@@ -70,14 +78,20 @@ impl FixtureOptions {
                 _ => return Err(crate::usage().into()),
             }
         }
-        Ok((request, selection))
+        Ok((
+            request,
+            FixtureCli {
+                selection,
+                absolute_pacing,
+            },
+        ))
     }
 
     pub(crate) fn play(
         self,
         path: &Path,
         stop: &Arc<AtomicBool>,
-        cli_selection: Option<plugins::Selection<'_>>,
+        cli_selection: Option<FixtureCli<'_>>,
     ) -> Result<()> {
         self.play_from(
             || {
@@ -96,7 +110,7 @@ impl FixtureOptions {
         self,
         open: impl FnOnce() -> Result<R>,
         stop: &Arc<AtomicBool>,
-        cli_selection: Option<plugins::Selection<'_>>,
+        cli_selection: Option<FixtureCli<'_>>,
     ) -> Result<()> {
         let mode = self.mode.unwrap_or_default();
         mode.validate()?;
@@ -111,8 +125,11 @@ impl FixtureOptions {
             (None, Some(name)) => video::DecodePreference::explicit(name)?,
             (None, None) => video::DecodePreference::default(),
         };
+        let absolute_pacing = cli_selection
+            .as_ref()
+            .is_some_and(|cli| cli.absolute_pacing);
         let selection = match cli_selection {
-            Some(selection) => selection,
+            Some(cli) => cli.selection,
             None => plugins::Selection::for_request(
                 self.managed_plugins,
                 None,
@@ -130,6 +147,7 @@ impl FixtureOptions {
                 ..Default::default()
             },
             self.wayland_feedback,
+            absolute_pacing,
             selected.filter,
             self.overlay,
         )
@@ -145,6 +163,7 @@ impl crate::Client {
         options: FixtureOptions,
         stop: &Arc<AtomicBool>,
     ) -> Result<()> {
+        let _scope = crate::plugins::authority::playback(false, options.managed_plugins)?;
         options.play_from(|| Ok(clip), stop, None)
     }
 }
@@ -152,6 +171,16 @@ impl crate::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_reports_absolute_deadlines_only_when_requested() {
+        let (_, flags) = FixtureOptions::cli(&[]).unwrap();
+        assert!(!flags.absolute_pacing);
+        let (request, flags) =
+            FixtureOptions::cli(&["--wayland-feedback", "--absolute-pacing"]).unwrap();
+        assert!(flags.absolute_pacing && request.wayland_feedback);
+        assert!(FixtureOptions::cli(&["--absolute-pacing", "--absolute-pacing"]).is_err());
+    }
 
     #[test]
     fn fixture_accepts_decoder_policy_and_rejects_live_only_flags() {

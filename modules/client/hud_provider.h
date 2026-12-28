@@ -20,6 +20,13 @@ typedef struct {
     const M7StreamStats *stats;
 } M7HudSampleV1;
 
+// When a hosted viewer has a current delivery report, size covers this
+// extension. Older formatters can still read the original sample prefix.
+typedef struct {
+    M7HudSampleV1 base;
+    const M7RemoteStats *remote;
+} M7HostedHudSampleV1;
+
 // Prepopulated with the bundled presentation, including renderer-specific
 // diagnostics. Keep 1..16 nonempty, NUL-terminated rows, one line each.
 // The two compact fields may be empty and policy may contain line breaks.

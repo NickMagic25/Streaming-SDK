@@ -1,6 +1,7 @@
 //! One launch, one RTSP exchange. Never replay a consumed ticket on a second transport.
 use super::{Start, stopping, wire};
 use crate::control::Result;
+use crate::plugins::sdk_worker::{Builtin, transport::Media};
 use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 use std::{
     collections::BTreeMap,
@@ -22,6 +23,8 @@ pub(super) struct Negotiated {
     pub framing: Option<Framing>,
     pub full_range: bool,
     pub capture: bool,
+    /// This viewer runs on the host. The host reports the outer connection.
+    pub delivery: bool,
     pub features: u32,
     pub encryption: u32,
     pub mapping: Vec<u8>,
@@ -240,27 +243,7 @@ fn number(sdp: &str, name: &str) -> Result<u32> {
         s.parse()?
     })
 }
-fn audio_map(sdp: &str, channels: u32) -> Result<Vec<u8>> {
-    if channels == 2 {
-        return Ok(vec![1, 1, 0, 1]);
-    }
-    for s in sdp
-        .lines()
-        .filter_map(|s| s.strip_prefix("a=fmtp:97 surround-params="))
-    {
-        let digits: Vec<_> = s.trim().bytes().map(|c| c.wrapping_sub(b'0')).collect();
-        if digits.len() == channels as usize + 3
-            && digits[0] as u32 == channels
-            && u16::from(digits[1]) + u16::from(digits[2]) == channels as u16
-            && digits[1] >= digits[2]
-            && digits[3..].iter().all(|&v| v < digits[0])
-        {
-            return Ok(digits[1..].to_vec());
-        }
-    }
-    Err("no matching surround audio mapping".into())
-}
-pub(super) fn negotiate(req: &Start<'_>) -> Result<Negotiated> {
+pub(super) fn negotiate(worker: &mut Builtin, req: &Start<'_>) -> Result<Negotiated> {
     let peer = req.peer;
     let url = format!("rtsp://{peer}");
     let mut hs = Handshake {
@@ -284,8 +267,9 @@ pub(super) fn negotiate(req: &Start<'_>) -> Result<Negotiated> {
     let pyro = req.profile.0 >= 0x10000;
     let mut capture = attribute(&sdp, "x-ss-video.captureTiming").ok().flatten() == Some("1")
         && std::env::var_os("MOONLIGHT_CAPTURE_TIMING").as_deref() != Some("0".as_ref());
+    let mut delivery = attribute(&sdp, "x-ss-video.deliveryReports").ok().flatten() == Some("1");
     let mut full_range = false;
-    let (framing, specific) = if pyro {
+    let (framing, mut specific) = if pyro {
         let p = Request {
             codecs: req.codecs,
             ten: req.profile.ten(),
@@ -307,22 +291,62 @@ pub(super) fn negotiate(req: &Start<'_>) -> Result<Negotiated> {
         }
         (Some(answer.framing), attrs)
     } else {
-        let format = match req.profile.0 {
-            1 | 4 => 0,
-            0x100..=0x800 => 1,
-            0x1000..=0x8000 => 2,
-            _ => return Err("unsupported profile".into()),
-        };
-        (
-            None,
-            format!("a=x-nv-vqos[0].bitStreamFormat:{format} \r\n"),
-        )
+        (None, String::new())
     };
-    let reserved = [0x5510u16, 0x5511];
-    let plugin = wire::describe(&sdp, if capture { &reserved } else { &[] }, pyro);
-    capture &= !plugin.capture_conflict;
+    let mut reserved = Vec::new();
+    if capture {
+        reserved.extend([0x5510, 0x5511]);
+    }
+    if delivery {
+        reserved.push(super::control::DELIVERY);
+    }
+    let plugin = wire::describe(&sdp, &reserved, pyro);
+    capture &= !plugin
+        .claimed
+        .iter()
+        .any(|id| matches!(id, 0x5510 | 0x5511));
+    delivery &= !plugin.claimed.contains(&super::control::DELIVERY);
     let channels = req.surround & 65535;
-    let mapping = audio_map(&sdp, channels)?;
+    // Keep the authenticated peer, credentials, headers and complete SDP in
+    // this process. Only candidate channel mappings are needed from DESCRIBE.
+    let media = Media {
+        profile: req.profile.0,
+        hdr: req.profile.1,
+        full_range,
+        bitrate: req.bitrate,
+        channels: channels.try_into()?,
+        encrypted_video: encryption & 2 != 0,
+        encrypted_audio: encryption & 4 != 0,
+    };
+    let mut offer = media.encode();
+    if channels != 2 {
+        for value in sdp
+            .lines()
+            .filter_map(|s| s.strip_prefix("a=fmtp:97 surround-params="))
+        {
+            let digits = value.trim().as_bytes();
+            if digits.len() == channels as usize + 3
+                && digits.iter().all(u8::is_ascii_digit)
+                && digits[0] - b'0' == media.channels
+            {
+                offer.extend(digits[1..].iter().map(|v| v - b'0'));
+            }
+        }
+    }
+    let reply = worker.request(&offer, 11 + channels as usize)?;
+    if reply.is_empty() {
+        return Err("no matching surround audio mapping".into());
+    }
+    let params = media
+        .parameters(&offer, &reply)
+        .ok_or("invalid GameStream transport parameters")?;
+    if !pyro {
+        write!(
+            specific,
+            "a=x-nv-vqos[0].bitStreamFormat:{} \r\n",
+            params.format
+        )?;
+    }
     let a = hs.request("SETUP", "streamid=audio/0/0", "")?;
     let audio = a.lane(48000)?;
     let session = a
@@ -341,23 +365,20 @@ pub(super) fn negotiate(req: &Start<'_>) -> Result<Negotiated> {
         .map(|n| n.parse::<u32>())
         .transpose()?
         .unwrap_or(0);
-    let packet_size = if encryption & 2 != 0 { 992 } else { 1024 };
+    let packet_size = params.packet_size;
     let mut body = format!(
         "v=0\r\no=android 0 14 IN {} {}\r\ns=NVIDIA Streaming Client\r\n{specific}",
         if peer.is_ipv4() { "IPv4" } else { "IPv6" },
         peer.ip()
     );
-    let bitrate = (req.bitrate * 4 / 5).min(100000);
+    let bitrate = params.bitrate;
     // Motion/input feedback, Steam reports, PCM, and extended DualSense outputs.
     // No microphone is opened or advertised by this provider.
     let native_flags = if cfg!(sdl_controllers) { 31 } else { 0 };
     let mut field = |key: &str, value: u32| write!(body, "a={key}:{value} \r\n").unwrap();
     for (key, n) in [
         ("x-nv-general.useReliableUdp", 13),
-        (
-            "x-nv-general.featureFlags",
-            if encryption & 4 != 0 { 0xa7 } else { 0x87 },
-        ),
+        ("x-nv-general.featureFlags", params.features),
         ("x-ml-general.featureFlags", native_flags | plugin.flags),
         ("x-ss-general.encryptionEnabled", encryption),
         ("x-nv-video[0].clientViewportWd", req.width),
@@ -367,10 +388,7 @@ pub(super) fn negotiate(req: &Start<'_>) -> Result<Negotiated> {
         ("x-nv-video[0].packetSize", packet_size),
         ("x-nv-video[0].videoEncoderSlicesPerFrame", 1),
         ("x-nv-video[0].maxNumReferenceFrames", 1),
-        (
-            "x-nv-video[0].encoderCscMode",
-            (if req.profile.1 { 4 } else { 2 }) | u32::from(full_range),
-        ),
+        ("x-nv-video[0].encoderCscMode", params.color),
         ("x-nv-video[0].dynamicRangeMode", req.profile.ten().into()),
         (
             "x-ss-video[0].chromaSamplingType",
@@ -396,6 +414,9 @@ pub(super) fn negotiate(req: &Start<'_>) -> Result<Negotiated> {
     if capture {
         field("x-ml-video.captureTiming", 1);
     }
+    if delivery {
+        field("x-ml-video.deliveryReports", 1);
+    }
     let level = plugin.max_h264_level;
     if level != 0 && req.profile.0 & 15 != 0 {
         field("x-nv-video[0].maxH264Level", level);
@@ -420,8 +441,9 @@ pub(super) fn negotiate(req: &Start<'_>) -> Result<Negotiated> {
         framing,
         full_range,
         capture,
+        delivery,
         features,
         encryption,
-        mapping,
+        mapping: params.mapping,
     })
 }

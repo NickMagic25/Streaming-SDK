@@ -268,6 +268,7 @@ plugins	streaming_plugins::plugins::packaged::PLACE	direct	bridge.constants	SDK 
 plugins	streaming_plugins::plugins::packaged::Slot::MEDIA	adapter	bridge.constants	Ordered native media contract stems.
 plugins	streaming_plugins::plugins::packaged::TOUCH	direct	bridge.constants	SDK string identifier.
 plugins	streaming_plugins::plugins::packaged::VIEW	direct	bridge.constants	SDK string identifier.
+plugins	streaming_plugins::plugins::protocol::MAX_ARGUMENTS	direct	bridge.constants	Maximum argument count of a viewer management request.
 plugins	streaming_plugins::plugins::repository::OFFICIAL	direct	bridge.constants	SDK string identifier.
 plugins	streaming_plugins::routes::MAX_HTTP	direct	bridge.constants	SDK numeric value.
 runtime	streaming_client::RUNTIME_VERSION	direct	bridge.constants	SDK string identifier.

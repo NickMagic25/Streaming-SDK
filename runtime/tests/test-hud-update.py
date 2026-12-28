@@ -54,6 +54,9 @@ int32_t ml_hud_format_v1(const void *sample, void *content) {
     assert base in run("modules", "status", name)
     run("modules", "update", name)
     marker = "HUD callback 3840x2160"
+    env["M7_CORE_SANDBOX"] = "on"
+    assert marker not in run("demo-video", "--stats", "--decoder=software")
+    env["M7_CORE_SANDBOX"] = "off"
     assert marker in run("demo-video", "--stats", "--decoder=software")
     run("modules", "rollback", name)
     assert base in run("modules", "status", name)

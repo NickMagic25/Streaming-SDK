@@ -113,7 +113,10 @@ def amaterasu(target, scratch):
         keyboard = scratch / "host.input.json"
         keyboard.write_bytes(subprocess.check_output([binary, "export", "host.input"]))
         yield "host.input", "any", keyboard
-    yield "host.pointer", target, cargo_example(target, "streaming-device-output", "pointer_output")
+    # Linking the host updater into the converter changes the Linux exception
+    # table on unrelated updater edits. Keep the converter independent.
+    yield "host.pointer", target, cargo_example(
+        target, "streaming-device-output", "pointer_output", "--no-default-features")
     if target == WINDOWS:
         yield "host.desktop-input", target, cargo_example(target, "streaming-device-output", "desktop_input")
         yield "host.vhf", target, cargo_example(target, "streaming-device-output", "vhf_port")

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::desktop::{Panel, provider::Viewport};
 use crate::plugins::native::{Factories, RepairFn, VideoDraw, VideoRepair, VideoSource};
+use crate::plugins::sdk_worker::renderer;
 
 #[repr(C)]
 struct RepairInput {
@@ -14,6 +15,32 @@ struct RepairInput {
 }
 use super::timing_snapshot::NativeSnapshot;
 use tsuki_sdk::timing_feed::{GraphFrame, TimingSnapshot};
+// Synchronous, viewer-local callback. Only the nine numeric capabilities
+// cross the SDK boundary. The D3D device and the mode request stay local.
+unsafe extern "C" fn select_mode(
+    policy: *mut c_void,
+    caps: *const [i32; 9],
+    output: *mut [u8; 3],
+) -> i32 {
+    // SAFETY: ml_dxgi_open owns both arrays for this call. The borrow of
+    // render_policy lasts through ml_dxgi_open and has no concurrent users.
+    let (policy, caps) = unsafe { (&mut *policy.cast::<layers::RenderPolicy>(), &*caps) };
+    let mut request = vec![renderer::DXGI_MODE];
+    request.extend(caps[..7].iter().map(|&v| v as u8));
+    request.extend(caps[7].to_le_bytes());
+    request.extend(caps[8].to_le_bytes());
+    match policy.query(&request) {
+        Ok(reply) => {
+            // SAFETY: output is a writable three-byte buffer in ml_dxgi_open.
+            unsafe { *output = reply };
+            1
+        }
+        Err(e) => {
+            eprintln!("[display] DXGI policy failed: {e}");
+            0
+        }
+    }
+}
 unsafe extern "C" {
     fn ml_dxgi_points(p: *mut c_void, now: u64, out: *mut GraphFrame, count: u32) -> u32;
     fn ml_dxgi_timing(p: *mut c_void, out: *mut NativeSnapshot, size: usize) -> i32;
@@ -24,6 +51,7 @@ unsafe extern "C" {
         hdr: i32,
         pace: *const c_void,
         settings: *const i32,
+        fixed_budget: i32,
         width: u32,
         height: u32,
         fps: i32,
@@ -33,12 +61,17 @@ unsafe extern "C" {
         layout: *const u8,
         font: *const u8,
         font_len: u32,
+        policy: *mut c_void,
+        choose: unsafe extern "C" fn(*mut c_void, *const [i32; 9], *mut [u8; 3]) -> i32,
     ) -> *mut c_void;
     fn ml_dxgi_composition_active(p: *mut c_void) -> i32;
     fn ml_dxgi_vrr_active(p: *mut c_void) -> i32;
     fn ml_dxgi_ullm_rate_limit_hz(p: *mut c_void) -> i32;
     fn ml_dxgi_bind_hud(p: *mut c_void, format: streaming_hud::Format);
     fn ml_dxgi_close(p: *mut c_void);
+    fn ml_dxgi_shared_open(p: *mut c_void, handle: *mut c_void, gray: u8) -> i32;
+    fn ml_dxgi_shared_acquire(p: *mut c_void) -> i32;
+    fn ml_dxgi_shared_release(p: *mut c_void) -> i32;
     fn ml_dxgi_device(p: *mut c_void) -> *mut c_void;
     fn ml_dxgi_receive_pyro(
         p: *mut c_void,
@@ -105,6 +138,8 @@ fn embedded_window_preserves_host_dpi_policy() {
 
 pub(super) struct Dxgi {
     p: NonNull<c_void>,
+    render_policy: layers::RenderPolicy,
+    shared: bool,
     _pacing: Option<PacingPlugin>,
     _hud: Option<streaming_hud::Presentation>,
     repair: Option<Instance<VideoRepair>>,
@@ -122,6 +157,7 @@ crate::plugins::builtin!(Dxgi, "dxgi-render", "DirectX renderer", "video-render/
 impl Dxgi {
     pub fn open(
         w: &Window,
+        mut render_policy: layers::RenderPolicy,
         profile: Profile,
         mut pacing: Option<PacingPlugin>,
         settings: Option<VrrSettings>,
@@ -134,7 +170,12 @@ impl Dxgi {
         sources: Factories<VideoSource>,
     ) -> Result<Self> {
         static FONT: &[u8] = include_bytes!("../../assets/ModeSeven.ttf");
-        let hud = streaming_hud::Presentation::for_layout(layout);
+        let profile_settings = settings.map(|s| s.for_stream(mode.fps));
+        let hud = if crate::plugins::authority::isolated() {
+            None
+        } else {
+            streaming_hud::Presentation::for_layout(layout)
+        };
         let layout = hud.as_ref().map_or(layout, |p| p.layout);
         let p = NonNull::new(unsafe {
             ml_dxgi_open(
@@ -142,7 +183,10 @@ impl Dxgi {
                 profile.0,
                 profile.1.into(),
                 pacing.as_ref().map_or(std::ptr::null(), |p| p.table()),
-                settings.as_ref().map_or(std::ptr::null(), |s| s.0.as_ptr()),
+                profile_settings
+                    .as_ref()
+                    .map_or(std::ptr::null(), |s| s.as_ptr()),
+                settings.is_some_and(VrrSettings::fixed_budget).into(),
                 mode.width,
                 mode.height,
                 mode.fps,
@@ -152,6 +196,8 @@ impl Dxgi {
                 layout.renderer_bytes().as_ptr(),
                 FONT.as_ptr(),
                 FONT.len() as u32,
+                std::ptr::from_mut(&mut render_policy).cast(),
+                select_mode,
             )
         })
         .ok_or(
@@ -168,6 +214,8 @@ impl Dxgi {
         }
         let mut renderer = Self {
             p,
+            render_policy,
+            shared: false,
             _pacing: pacing,
             _hud: hud,
             repair: None,
@@ -212,6 +260,19 @@ impl Drop for Dxgi {
     }
 }
 impl Renderer for Dxgi {
+    fn shared_texture(&mut self, handle: &std::os::windows::io::OwnedHandle, gray: u8) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        // The presenter imports its own COM reference during this call.
+        unsafe { ml_dxgi_shared_open(self.p.as_ptr(), handle.as_raw_handle(), gray) != 0 }
+    }
+    fn acquire_shared(&mut self) -> bool {
+        self.shared = unsafe { ml_dxgi_shared_acquire(self.p.as_ptr()) != 0 };
+        self.shared
+    }
+    fn release_shared(&mut self) -> bool {
+        self.shared = false;
+        unsafe { ml_dxgi_shared_release(self.p.as_ptr()) != 0 }
+    }
     fn timing_snapshot(&self) -> Option<TimingSnapshot> {
         let mut s = NativeSnapshot::default();
         if unsafe { ml_dxgi_timing(self.p.as_ptr(), &mut s, size_of::<NativeSnapshot>()) } == 0 {
@@ -318,20 +379,36 @@ impl Renderer for Dxgi {
         decoded
     }
     fn submit(&mut self, f: &Frame, id: u64, _: Option<&mut Oracle>) -> Result<Submission> {
-        let mut repair = self.repair.as_mut().map(|instance| {
-            let (context, run) = instance.callback();
-            RepairInput {
-                context,
-                run,
-                result: 0,
-            }
-        });
+        let check = !self.shared && std::mem::take(&mut self.check_upload);
+        let passes = self.render_policy.passes(
+            f,
+            layers::PassInputs {
+                verify: check,
+                repair: self.repair.is_some(),
+                overlay: self.overlay,
+                stats: self.stats,
+                ..Default::default()
+            },
+        )?;
+        let mut repair = self
+            .repair
+            .as_mut()
+            .filter(|_| passes & renderer::REPAIR != 0)
+            .map(|instance| {
+                let (context, run) = instance.callback();
+                RepairInput {
+                    context,
+                    run,
+                    result: 0,
+                }
+            });
         let (p, sample) = (self.p, &mut self.sample);
-        let flags = i32::from(self.overlay) | (i32::from(self.stats) << 1);
-        let check = std::mem::take(&mut self.check_upload);
+        let flags = i32::from(passes & renderer::OVERLAY != 0)
+            | (i32::from(passes & renderer::STATS != 0) << 1);
         // Redraw the last accepted picture. The native presenter checks
         // whether newer decode work has already overwritten its planes.
-        let direct = self.direct_frame == Some(id) || (f.1.generated() && self.direct_shown);
+        let direct = !self.shared
+            && (self.direct_frame == Some(id) || (f.1.generated() && self.direct_shown));
         let mut submit = |draws: *mut DrawInputs| unsafe {
             ml_dxgi_submit(
                 p.as_ptr(),
@@ -386,7 +463,7 @@ impl Renderer for Dxgi {
         }
     }
     fn can_redraw(&self) -> bool {
-        self.drawing.as_ref().is_some_and(Drawing::can_redraw)
+        !self.shared && self.drawing.as_ref().is_some_and(Drawing::can_redraw)
     }
     fn redraw(&mut self, now: u64) -> Result<bool> {
         Ok(self.drawing.as_mut().is_some_and(|d| d.redraw(now)))

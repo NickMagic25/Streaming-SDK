@@ -44,8 +44,8 @@ set "LIBS=m7pyrocodec.lib user32.lib advapi32.lib shell32.lib ole32.lib dxgi.lib
 set "PYRO=%CODEC%\pyrowave\pyrowave"
 cl %CXXFLAGS% /LD /I"%PYRO%" /I"%PYRO%\Granite\third_party\khronos\vulkan-headers\include" /I"%CODEC%\app\streaming\video\pyrowave" ^
     "%PROVIDER%renderer.cpp" "%PROVIDER%calibration.cpp" /link /DEF:"%PROVIDER%renderer.def" ^
-    /IMPLIB:"%PROVIDER%moonlight7-pyro.lib" /OUT:"%PROVIDER%moonlight7-pyro.dll" %LIBS% || exit /b 1
+    /IMPLIB:"%PROVIDER%tsuki-pyro.lib" /OUT:"%PROVIDER%tsuki-pyro.dll" %LIBS% || exit /b 1
 cl %CXXFLAGS% /I"%PYRO%" /I"%PYRO%\Granite\third_party\khronos\vulkan-headers\include" ^
     "%PROVIDER%fixture.cpp" /link /OUT:"%PROVIDER%pyro-fixture.exe" %LIBS% || exit /b 1
-cl %CXXFLAGS% "%PROVIDER%renderer_test.cpp" /link /OUT:"%PROVIDER%renderer-test.exe" "%PROVIDER%moonlight7-pyro.lib" || exit /b 1
+cl %CXXFLAGS% "%PROVIDER%renderer_test.cpp" /link /OUT:"%PROVIDER%renderer-test.exe" "%PROVIDER%tsuki-pyro.lib" || exit /b 1
 exit /b 0

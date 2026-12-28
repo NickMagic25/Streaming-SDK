@@ -16,7 +16,7 @@ struct Library(HMODULE);
 #[cfg(windows)]
 impl Library {
     fn open() -> Result<Self> {
-        let name: Vec<u16> = "moonlight7-pyro.dll\0".encode_utf16().collect();
+        let name: Vec<u16> = "tsuki-pyro.dll\0".encode_utf16().collect();
         let handle = unsafe {
             LoadLibraryExW(
                 name.as_ptr(),

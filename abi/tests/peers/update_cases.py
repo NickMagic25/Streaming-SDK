@@ -87,7 +87,7 @@ def console(Scenario):
 
 def registrations(Scenario, root):
     channels = dict(repository="Test/Package",
-                    keys={"nightly": "a" * 64, "stable": KEY},
+                    keys={"pre-release": "a" * 64, "stable": KEY},
                     modules=[dict(id="demo", contract="demo/1", targets=[TARGET])])
     s = Scenario("updates", dict(modules=[dict(DEMO, validate="peer")]))
     s.call("target", result=TARGET)

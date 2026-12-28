@@ -72,6 +72,17 @@ impl Manager {
     /// This runs native library initialization and table entry points. Only
     /// invoke it for a trusted package implementing the provider contracts.
     pub unsafe fn check_media(&self) -> Result<Vec<CheckedProvider>> {
+        // SAFETY: caller owns the package and its ABI.
+        unsafe { self.check_media_with(None) }
+    }
+
+    /// # Safety
+    /// As for [Self::check_media]. Each broker must meet [Factory::prepare_with]
+    /// requirements.
+    pub unsafe fn check_media_with(
+        &self,
+        authorize: Option<Authorize>,
+    ) -> Result<Vec<CheckedProvider>> {
         if Slot::Host.beside_backend(self)?.is_some()
             != Slot::Session.beside_backend(self)?.is_some()
         {
@@ -82,7 +93,7 @@ impl Manager {
         // Preflight also validates repair when it is switched off for playback.
         for &slot in Slot::MEDIA {
             for selection in prefs.arrange(slot)?.plugins {
-                let factory = unsafe { Factory::prepare(slot, selection)? };
+                let factory = unsafe { Factory::prepare_with(slot, selection, authorize)? };
                 let module = factory.module();
                 checked.push(CheckedProvider {
                     id: module.id.clone(),
@@ -129,6 +140,10 @@ impl Manager {
         let filter = if slot == Slot::VideoFilter {
             let mut frame = FilterFrame::layout(&info).ok_or("invalid filter dimensions")?;
             let (ops, _) = self.managed(stream_supports_face_maps())?;
+            #[cfg(target_os = "linux")]
+            if matches!(ops.filter, Some(Filter::Native(..))) {
+                return Err("local filters require the player sandbox".into());
+            }
             if let Some(Filter::Signed(_, lut)) = ops.filter {
                 frame.lut = Some(lut);
             }

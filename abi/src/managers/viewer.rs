@@ -115,25 +115,15 @@ impl Endpoint for Client {
                 return json(self.manager.selected(slot).map_err(Error::failed)?);
             }
             "managed" => {
-                use streaming_plugins::Filter;
                 let (selection, active) =
                     self.manager.managed(parse(input)?).map_err(Error::failed)?;
-                let filter = selection.filter.map(|filter| match filter {
-                    Filter::Grayscale => json!({"kind":"grayscale"}),
-                    Filter::Signed(id, lut) => json!({"kind":"signed","id":id,
-                        "eight": &lut.video_table(false)[..256], "ten":&lut.video_table(true)[..]}),
-                });
-                let pad = selection.pad.map(|(id, map)| {
-                    let destinations =
-                        [0, 1, 2, 3].map(|i| map.apply(1 << (12 + i)).trailing_zeros() - 12);
-                    json!({"id":id,"destinations":destinations})
-                });
-                return json(json!({"active":active,"filter":filter,"pad":pad}));
+                return crate::repository::project(selection, active);
             }
             _ => return Err(Error::unsupported()),
         };
-        if args.len() > 6
-            || (method == "request" && !(1..=4).contains(&args.len()))
+        // Companion CLI requests include the leading "plugins manage" pair.
+        if args.len() > protocol::MAX_ARGUMENTS + 2
+            || (method == "request" && !(1..=protocol::MAX_ARGUMENTS).contains(&args.len()))
             || args
                 .iter()
                 .any(|arg| arg.len() > 16 * 1024 || arg.contains('\0'))

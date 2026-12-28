@@ -4,7 +4,7 @@ mod abi;
 mod bundled;
 use abi::Table;
 pub use abi::{Frame, Motion, Motors};
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 use streaming_updates::{Module, TARGET};
 
 pub const MODULE: Module = Module {
@@ -17,12 +17,14 @@ pub const MODULE: Module = Module {
 };
 
 // Keep the library alive for as long as any thread can use the table.
-static ACTIVE: LazyLock<Option<(Table, libloading::Library)>> = LazyLock::new(|| {
-    load().unwrap_or_else(|error| {
-        eprintln!("client.input-policy unavailable ({error}), using bundled behavior");
-        None
-    })
-});
+static ACTIVE: OnceLock<Option<(Table, libloading::Library)>> = OnceLock::new();
+
+/// Pin the bundled policy for an isolated player before opening its devices.
+/// A previously loaded native table cannot be revoked while threads use it.
+/// Return false if initializing the current process in isolation is no longer safe.
+pub fn prepare_bundled() -> bool {
+    ACTIVE.get_or_init(|| None).is_none()
+}
 
 #[allow(unsafe_code)]
 fn load() -> streaming_updates::Result<Option<(Table, libloading::Library)>> {
@@ -61,11 +63,19 @@ fn load() -> streaming_updates::Result<Option<(Table, libloading::Library)>> {
 
 /// Resolve and pin native code before any controller starts sending feedback.
 pub fn prepare() {
-    LazyLock::force(&ACTIVE);
+    let _ = active();
 }
 
 fn active() -> Option<&'static Table> {
-    ACTIVE.as_ref().map(|(table, _)| table)
+    ACTIVE
+        .get_or_init(|| {
+            load().unwrap_or_else(|error| {
+                eprintln!("client.input-policy unavailable ({error}), using bundled behavior");
+                None
+            })
+        })
+        .as_ref()
+        .map(|(table, _)| table)
 }
 
 pub fn disconnect(buttons: u32) -> bool {
@@ -167,4 +177,14 @@ pub fn waveform<'a>(sequence: u32, samples: &'a [u8], scratch: &'a mut [u8]) -> 
         *dst = result.to_le_bytes();
     }
     out
+}
+
+#[test]
+fn bundled_selection_cannot_be_replaced_by_later_preparation() {
+    assert!(prepare_bundled());
+    prepare();
+    assert!(active().is_none());
+    assert!(prepare_bundled());
+    assert!(disconnect(0x330));
+    assert_eq!(shortcut(i32::from(b'z')), Some(b'z'));
 }

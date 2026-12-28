@@ -456,6 +456,8 @@ mod tests {
             json!({"server_fields":["SessionURL0"]}),
             json!({"start_fields":["HostToken"]}),
             json!({"parameters":[{"on":"resume","field":"appuuid"}]}),
+            json!({"parameters":[{"on":"launch","field":"pairedSeatV1"}]}),
+            json!({"instance":{"source":"Instance","field":"PAIREDROOMV2","echo":"Confirmed"}}),
             json!({"routes":[{"operation":"op","path":"pair","scope":"paired","method":"GET","max_reply":32,"write":false}]}),
             json!({"routes":[{"operation":"op","path":"test","scope":"paired","method":"POST","max_reply":32,"write":false}]}),
             json!({"transport":{"max_h264_level":88}}),

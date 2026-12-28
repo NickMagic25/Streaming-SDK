@@ -56,6 +56,7 @@ impl Response {
 }
 
 /// The provider cannot switch descriptors or create new classes of devices.
+#[cfg(feature = "host")]
 pub(crate) fn valid(request: &Request, response: &Response) -> bool {
     if response.count == 0 || response.count as usize > response.events.len() {
         return false;

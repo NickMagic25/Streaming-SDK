@@ -32,7 +32,7 @@ pub(super) fn supported(fields: &[Setting]) -> bool {
     let mut keys = BTreeSet::new();
     fields.len() <= 32
         && fields.iter().all(|s| {
-            s.well_formed()
+            super::manifest::valid_setting(s)
                 && keys.insert(&s.key)
                 && accepts(s, &s.default)
                 && match s.kind.as_str() {

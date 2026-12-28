@@ -19,13 +19,10 @@ mod io;
 
 const PAIR_ERROR: &str = "host-provider and session-provider must be selected together";
 pub(crate) fn select(prefs: &mut Preferences) -> Result<Option<Box<dyn HostProvider>>> {
-    match (
-        Factory::<Host>::select(prefs)?,
-        Factory::<Session>::select(prefs)?,
-    ) {
+    match (prefs.select(Slot::Host)?, prefs.select(Slot::Session)?) {
         (None, None) => Ok(None),
         (Some(host), Some(session)) => {
-            let host = host.open(Open::default())?;
+            let host = Factory::<Host>::prepare(Slot::Host, host)?.open(Open::default())?;
             Ok(Some(Box::new(Package { host, session })))
         }
         _ => Err(PAIR_ERROR.into()),
@@ -34,7 +31,7 @@ pub(crate) fn select(prefs: &mut Preferences) -> Result<Option<Box<dyn HostProvi
 
 struct Package {
     host: Instance<Host>,
-    session: Factory<Session>,
+    session: Selection,
 }
 
 struct Destination<'a> {
@@ -91,6 +88,9 @@ impl Package {
     }
 
     fn call(&self, operation: &str, request: &[u8], out: &mut dyn Write, limit: u64) -> Result<()> {
+        if !self.host.module().allows(operation) {
+            return Err("host operation was not authorized".into());
+        }
         let f = self.host.module().extensions.protocol.call.unwrap();
         let name = CString::new(operation)?;
         collect(out, limit, operation, |dest| unsafe {
@@ -144,6 +144,9 @@ impl HostProvider for Package {
         options: &mut Options,
         _: &mut Preferences,
     ) -> Result<Box<dyn SessionProvider>> {
+        if options.launch_action.is_some() {
+            return Err("This host provider does not support the selected launch action".into());
+        }
         let invocation = options
             .invocation
             .as_deref()
@@ -164,7 +167,9 @@ impl HostProvider for Package {
         }))?;
         let mut handoff = Vec::new();
         self.call("authorize", &request, &mut handoff, 1024 * 1024)?;
-        let session = self.session.open(Open::default())?;
+        // Discovery, pairing and library actions never need a session library.
+        let session =
+            Factory::<Session>::prepare(Slot::Session, self.session)?.open(Open::default())?;
         let (tx, rx) = sync_channel(256);
         let events = Events {
             tx,

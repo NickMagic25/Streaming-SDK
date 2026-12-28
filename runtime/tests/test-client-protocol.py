@@ -112,7 +112,7 @@ def pair(root, server, *, storage_id=EXAMPLE):
     profile = config / f"127.0.0.1_{server.server_port}.pair"
     profile.touch(mode=0o600)
     profile.write_text("\n".join([
-        "moonlight-7-profile-v1", HOST, str(server.server_port), "0123456789abcdef",
+        "tsuki-profile-v1", HOST, str(server.server_port), "0123456789abcdef",
         openssl("x509", "-in", "client.pem", "-outform", "DER").hex(),
         openssl("pkey", "-in", "client.key", "-outform", "DER").hex(),
         openssl("x509", "-in", "peer.pem", "-outform", "DER").hex(),

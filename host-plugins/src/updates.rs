@@ -49,6 +49,15 @@ impl Release {
         &self.version
     }
 
+    pub(crate) fn is_preview(&self) -> bool {
+        // Callers only use authenticated SemVer releases.
+        self.version.contains('-')
+    }
+
+    pub(crate) fn newer_than(&self, other: &Self) -> Result<bool, Error> {
+        Ok(version(&self.version)? > version(&other.version)?)
+    }
+
     pub fn filename(&self) -> String {
         format!("{}.bin", self.sha256)
     }
@@ -81,8 +90,8 @@ pub struct Package {
 
 fn version(text: &str) -> Result<Version, Error> {
     let v = Version::parse(text)?;
-    if text.len() > 64 || !v.build.is_empty() || !v.pre.is_empty() {
-        return Err("expected a stable release version".into());
+    if text.len() > 64 || !v.build.is_empty() {
+        return Err("expected a semantic version without build metadata".into());
     }
     Ok(v)
 }

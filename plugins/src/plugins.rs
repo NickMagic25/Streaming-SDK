@@ -1,8 +1,12 @@
 //! Select trusted application providers and admit signed repository operations
-//! before a session. Only the application package may supply executable code.
-//! Managed v1 operations have no imports, native entry points or file references.
+//! before a session. Only trusted packages can supply in-process providers.
+//! Repository operations carry data only. Locally installed Linux filters
+//! have a separate admission path and run exclusively in isolated workers.
 pub(crate) mod claims;
 pub mod client_protocol;
+mod dependencies;
+#[cfg(target_os = "linux")]
+pub mod local;
 pub mod manifest;
 pub mod packaged;
 pub mod protocol;
@@ -78,7 +82,7 @@ pub fn core(manager: &Manager) -> impl Iterator<Item = Descriptor<String>> {
 }
 
 pub const GRAYSCALE_ID: &str = "core.grayscale";
-const MAGIC: &str = "moonlight7-module/1";
+const MAGIC: &str = "tsuki-module/1";
 const LUT_CONTRACT: &str = "post-process/luma-lut/1";
 const PAD_CONTRACT: &str = "controller/face-map/1";
 const TABLE_BYTES: usize = 256 + 1024 * 2;
@@ -94,12 +98,16 @@ pub struct Verified {
     pub operation: Operation,
 }
 pub enum Operation {
+    #[cfg(target_os = "linux")]
+    Native(local::Image),
     Luma(Box<LumaLut>),
     Face(FaceMap),
 }
 impl Operation {
     pub fn contract(&self) -> &'static str {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Native(_) => local::CONTRACT,
             Self::Luma(_) => LUT_CONTRACT,
             Self::Face(_) => PAD_CONTRACT,
         }
@@ -235,7 +243,10 @@ pub fn verify_bytes(bytes: &[u8], signature: &[u8], key: &PKey<Public>) -> Resul
         operation,
     })
 }
-fn parse_lut(data: &[u8]) -> Result<LumaLut> {
+
+/// Decode a checked worker response or a verified package's luma lookup table.
+/// This checks the table size and range. It does not authenticate the source.
+pub fn parse_lut(data: &[u8]) -> Result<LumaLut> {
     if data.len() != TABLE_BYTES {
         return Err("invalid plugin table size".into());
     }
@@ -253,6 +264,8 @@ fn parse_lut(data: &[u8]) -> Result<LumaLut> {
 }
 
 pub enum Filter {
+    #[cfg(target_os = "linux")]
+    Native(String, local::Image, manifest::Config),
     Grayscale,
     Signed(String, Box<LumaLut>),
 }
@@ -408,6 +421,8 @@ impl Selected {
     /// repository catalog or launcher preferences.
     fn ids(&self) -> impl Iterator<Item = &str> {
         let video = match &self.filter {
+            #[cfg(target_os = "linux")]
+            Some(Filter::Native(id, ..)) => Some(id.as_str()),
             Some(Filter::Signed(id, _)) => Some(id.as_str()),
             _ => None,
         };
@@ -605,7 +620,7 @@ mod tests {
         let mut bad_range = good.clone();
         *bad_range.last_mut().unwrap() = 4;
         for bytes in [
-            payload("moonlight7-module/2", LUT_CONTRACT, "x"),
+            payload("tsuki-module/2", LUT_CONTRACT, "x"),
             payload(MAGIC, "video-decode/1", "x"),
             payload(MAGIC, LUT_CONTRACT, "core.grayscale"),
             payload(MAGIC, LUT_CONTRACT, "x\tbroken"),

@@ -3,11 +3,40 @@ project(m7_core_vrr LANGUAGES CXX)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3>=3.4.0)
-add_library(core_vrr SHARED plugin.cpp ../pacing.cpp
+set(vrr_sources plugin.cpp ../pacing.cpp
     ../qt-vrr/app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrtimingcontroller.cpp)
+add_library(core_vrr SHARED ${vrr_sources})
 target_compile_features(core_vrr PRIVATE cxx_std_17)
 target_link_libraries(core_vrr PRIVATE PkgConfig::AVUTIL PkgConfig::SDL3)
 set_target_properties(core_vrr PROPERTIES PREFIX "" OUTPUT_NAME "core.vrr"
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
+
+include(CTest)
+if(BUILD_TESTING AND WIN32)
+    enable_language(C)
+    add_executable(test_dxgi_batch test_dxgi_batch.c ../pacing_broker.cpp
+        worker.cpp ../core-repair/worker.c ${vrr_sources})
+    target_compile_features(test_dxgi_batch PRIVATE c_std_11 cxx_std_17)
+    target_include_directories(test_dxgi_batch PRIVATE ${AVUTIL_INCLUDE_DIRS} ${SDL3_INCLUDE_DIRS})
+    target_compile_definitions(test_dxgi_batch PRIVATE M7_EMBEDDED M7_DXGI_BROKER)
+    add_test(NAME dxgi_batch COMMAND test_dxgi_batch)
+endif()
+
+# Standalone transport harness. The backend embeds both policies.
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(core_vrr_worker worker.cpp ${vrr_sources})
+    target_compile_features(core_vrr_worker PRIVATE cxx_std_17)
+    target_include_directories(core_vrr_worker PRIVATE ${AVUTIL_INCLUDE_DIRS} ${SDL3_INCLUDE_DIRS})
+    set_target_properties(core_vrr_worker PROPERTIES OUTPUT_NAME "core.vrr.worker")
+endif()
 install(TARGETS core_vrr RUNTIME DESTINATION core-plugins LIBRARY DESTINATION core-plugins)
 install(FILES video-pacing.json DESTINATION core-plugins)
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test_vrr_worker ../../../runtime/native/tests/pacing_adapter.cpp ../pacing_broker.cpp test_pipes.cpp)
+    target_compile_features(test_vrr_worker PRIVATE cxx_std_17)
+    target_compile_options(test_vrr_worker PRIVATE -UNDEBUG)
+    target_compile_definitions(test_vrr_worker PRIVATE M7_TEST_PACING_BROKER)
+    add_test(NAME pacing_worker COMMAND test_vrr_worker $<TARGET_FILE:core_vrr_worker>)
+    set_tests_properties(pacing_worker PROPERTIES TIMEOUT 30)
+endif()

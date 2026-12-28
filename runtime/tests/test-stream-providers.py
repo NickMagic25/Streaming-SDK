@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import secrets
 import socketserver
@@ -14,6 +15,9 @@ import tempfile
 import threading
 import time
 
+fixtures = runpy.run_path(str(Path(__file__).with_name("provider_outputs.py")))
+run_provider = fixtures["run_provider"]
+provider_outputs = fixtures["provider_outputs"]
 ROOT = Path(__file__).resolve().parents[2]
 MACOS = sys.platform == "darwin"
 SHARED = ["-dynamiclib"] if MACOS else ["-shared", "-fPIC", "-Wl,-z,defs"]
@@ -255,7 +259,7 @@ def cocoa_viewer(root, exe, args, env, *, embedded=False):
     cmd = ["/usr/bin/open", "-n", "-W", app, "--stdout", stdout, "--stderr", stderr]
     for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TEST_PORT", "TEST_LOG",
                 "SDL_VIDEODRIVER", "SDL_AUDIODRIVER", "M7_TEST_AUDIO_PATH", "M7_TEST_OUTPUT",
-                "M7_TEST_HELD_KEY", "M7_TEST_PRIMARY", "M7_TEST_PULSE", "M7_TEST_VIEW_PULSE"):
+                "M7_CORE_SANDBOX", "M7_TEST_HELD_KEY", "M7_TEST_PRIMARY", "M7_TEST_PULSE", "M7_TEST_VIEW_PULSE"):
         if key in env:
             cmd.extend(["--env", f"{key}={env[key]}"])
     subprocess.run([*cmd, "--args", *args], check=True, timeout=30)
@@ -276,13 +280,17 @@ def test(root, peer, backend, standalone, consumer, *, wayland=False):
     # Only distributable SDK headers and third-party source, no source-tree
     # include path, no backend linkage, no private host symbols.
     shutil.copytree(ROOT / "client/include", root / "sdk")
+    shutil.copyfile(NATIVE / "tests/provider_outputs.h", root / "provider_outputs.h")
     log, pad, payload = root / "log", root / "pad", root / "payload"
     audio = root / "audio"
+    outputs = dict(TEST_LOG=log, M7_TEST_EVENTS=pad, M7_TEST_OUTPUT=payload, M7_TEST_AUDIO_PATH=audio)
     env = dict(os.environ, HOME=str(root), M7_TEST_AUDIO_PATH=str(audio), M7_TEST_PRIMARY="1", M7_TEST_HELD_KEY="1", XDG_CONFIG_HOME=str(root / "config"),
                XDG_DATA_HOME=str(root / "data"), TEST_LOG=str(log), M7_TEST_OUTPUT=str(payload),
                TEST_PORT=str(peer.server_address[1]), SDL_VIDEODRIVER="wayland" if wayland else ("cocoa" if MACOS else "x11"),
                SDL_AUDIODRIVER="dummy",
                LIBGL_ALWAYS_SOFTWARE="1")
+
+    env.pop("M7_CORE_SANDBOX", None)
 
     def bind(slot, source, *extra):
         name = f"core.{slot}.test"
@@ -306,8 +314,8 @@ def test(root, peer, backend, standalone, consumer, *, wayland=False):
             text = cocoa_viewer(root, exe, args, dict(env, **extra))
             assert not peer.errors, peer.errors
             return text
-        r = subprocess.run([exe, *args], cwd=root, env=dict(env, **extra), text=True,
-                           timeout=18, capture_output=True)
+        r = run_provider([exe, *args], cwd=root, env=dict(env, **extra), text=True,
+                         outputs=outputs, timeout=18, capture_output=True)
         assert (r.returncode == 0 if fail is None else r.returncode > 0 and fail in r.stderr), r
         assert not peer.errors, peer.errors
         return r.stdout
@@ -316,6 +324,7 @@ def test(root, peer, backend, standalone, consumer, *, wayland=False):
     assert "core.host-provider.gamestream" in stock and "core.session-provider.gamestream" in stock
     if standalone:
         assert "_nvstream._tcp.local." in run("browse")
+    env["M7_CORE_SANDBOX"] = "off"
     bind("host-provider", "stream_provider.c")
     run("list-apps", ADDRESS, fail="must be selected together")
     bind("session-provider", "stream_provider.c")
@@ -358,7 +367,8 @@ def test(root, peer, backend, standalone, consumer, *, wayland=False):
         log.write_text("")
         payload.write_bytes(b"")
         if mode == "cancel":
-            with subprocess.Popen([exe, *args, "--launcher-pipe"], cwd=root, env=env,
+            with provider_outputs(env, **outputs) as options, \
+                 subprocess.Popen([exe, *args, "--launcher-pipe"], cwd=root, **options,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as proc:
                 assert peer.ready.wait(4)
@@ -436,8 +446,8 @@ def test(root, peer, backend, standalone, consumer, *, wayland=False):
         if MACOS:
             out = cocoa_viewer(root, player, [], env, embedded=True)
         else:
-            proc = subprocess.run([player], cwd=root, env=env, text=True,
-                                  capture_output=True, timeout=30)
+            proc = run_provider([player], cwd=root, env=env, text=True, outputs=outputs,
+                                capture_output=True, timeout=30)
             assert proc.returncode == 0, proc
             out = proc.stdout
         assert peer.done.wait(2) and not peer.errors, peer.errors
@@ -467,8 +477,8 @@ def test(root, peer, backend, standalone, consumer, *, wayland=False):
         peer.paired = False
         peer.done.clear()
         peer.events.clear()
-        subprocess.run([Path(bridge).resolve(), "providerPlayback"], cwd=root,
-                       env=dict(env, M7_TEST_STREAM_BACKEND=str(exe)), timeout=24, check=True)
+        run_provider([Path(bridge).resolve(), "providerPlayback"], cwd=root, outputs=outputs,
+                     env=dict(env, M7_TEST_STREAM_BACKEND=str(exe)), timeout=24, check=True)
         assert peer.done.wait(2) and "ui-pair-v1" in peer.ops
         assert any(e["kind"] == "presented" and e["count"] >= 2 for e in peer.events)
     # Observe mapper and sink pulses at the controller, without an explicit
@@ -477,6 +487,7 @@ def test(root, peer, backend, standalone, consumer, *, wayland=False):
     peer.wait_pulse = wait_pulse
     peer.mode = "feedback"
     polls = root / "polls"
+    outputs["M7_TEST_POLLS"] = polls
     bind("audio-output", "provider_extensions.c", f'-DRESULT="{polls}"')
     for sink in ({}, {"M7_TEST_VIEW_PULSE": "1"}):
         peer.done.clear()
@@ -494,8 +505,8 @@ def test(root, peer, backend, standalone, consumer, *, wayland=False):
     (plugins / "audio-output.json").rename(root / "saved-audio.json")
     peer.mode = "pcm"
     peer.done.clear()
-    pcm = subprocess.run([exe, *args], cwd=root, text=True, timeout=5, capture_output=True,
-                         env=dict(env, SDL_VIDEODRIVER="unavailable"))
+    pcm = run_provider([exe, *args], cwd=root, text=True, timeout=5, capture_output=True,
+                       outputs=outputs, env=dict(env, SDL_VIDEODRIVER="unavailable"))
     assert pcm.returncode == 0 and "channels=1 rate=32000" in pcm.stderr, pcm
     assert peer.done.wait(2)
     assert not list(root.rglob("*.pair"))

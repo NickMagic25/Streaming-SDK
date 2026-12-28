@@ -1,5 +1,5 @@
 //! Sign and select a foreign C converter without touching a live input device.
-#![cfg(target_os = "linux")]
+#![cfg(all(feature = "host", target_os = "linux"))]
 use std::{fs, path::Path, process::Command};
 use streaming_device_output::{POINTER, Pointer, Request};
 use streaming_updates::{execute, selected};

@@ -255,8 +255,15 @@ impl Stream {
         let mut request = Self::default();
         let mut selection = plugins::Selection::default();
         let mut launcher_pipe = false;
+        let mut launch_action = None;
         for &flag in flags {
             if selection.accept(flag)? {
+                continue;
+            }
+            if let Some(action) = plugins::launch::Request::parse(flag) {
+                if launch_action.replace(action).is_some() {
+                    return Err("Only one launch action may be selected".into());
+                }
                 continue;
             }
             let (name, value) = flag
@@ -356,6 +363,7 @@ impl Stream {
         }
         let mut options = request.resolve(Some(selection))?;
         options.launcher_handoff = launcher_pipe;
+        options.launch_action = launch_action;
         Ok(options)
     }
 }
@@ -453,6 +461,21 @@ mod tests {
             assert!(options.decoder_policy.is_none());
             assert!(!options.stereo && !options.stats && !options.launcher_handoff);
         }
+    }
+
+    #[test]
+    fn only_one_linked_launch_action_can_be_requested() {
+        #[cfg(feature = "multiseat")]
+        {
+            let stream = Stream::cli(&["--seat=console", "--library-host=61"]).unwrap();
+            assert!(stream.launch_action.is_some());
+            assert_eq!(stream.library_host.as_deref(), Some("a"));
+            assert!(Stream::cli(&["--seat=console", "--seat=isolated"]).is_err());
+        }
+        #[cfg(not(feature = "multiseat"))]
+        assert!(Stream::cli(&["--seat=console"]).is_err());
+        assert!(Stream::cli(&["--unknown-action=console"]).is_err());
+        assert!(Stream::cli(&[]).unwrap().launch_action.is_none());
     }
 
     #[test]

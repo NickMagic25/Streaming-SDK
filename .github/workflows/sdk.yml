@@ -95,7 +95,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libavcodec-dev libavformat-dev libswscale-dev libavutil-dev libssl-dev \
             libgl-dev libopus-dev libfreetype-dev libasound2-dev libwayland-dev \
-            ffmpeg openssl libgles-dev libvulkan-dev libgl1-mesa-dri mesa-vulkan-drivers qt6-base-dev glslang-tools glslc xvfb xauth patchelf
+            ffmpeg openssl libgles-dev libvulkan-dev libgl1-mesa-dri mesa-vulkan-drivers qt6-base-dev glslang-tools glslc xvfb xauth patchelf \
+            bubblewrap libseccomp2
       - uses: ./.github/actions/sdl3
       - name: Test plugin management without the player
         run: |
@@ -136,6 +137,7 @@ jobs:
           qmake6 "$GITHUB_WORKSPACE/client/qt/tests/adapter.pro"
           make -j2
           ./adapter
+      - run: cargo fetch --manifest-path runtime/Cargo.toml --locked
       - run: cargo test --manifest-path runtime/Cargo.toml --workspace --locked
       - run: cargo test --manifest-path runtime/Cargo.toml --locked sdl_draw_source_pixels_and_input -- --ignored
         env:
@@ -262,6 +264,7 @@ jobs:
           # This optional test opens an installed Sunshine virtual display driver.
           cargo test --manifest-path modules/Cargo.toml --workspace --all-features --locked -- --skip sunshine_virtual_driver_protocol_read_only
           cargo test --manifest-path client/Cargo.toml --locked
+          cargo fetch --manifest-path runtime/Cargo.toml --locked
           cargo test --manifest-path runtime/Cargo.toml --workspace --locked
           cargo build --manifest-path examples/client/Cargo.toml --locked
           player=examples/client/target/debug/standalone-client.exe

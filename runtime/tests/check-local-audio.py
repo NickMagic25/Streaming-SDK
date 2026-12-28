@@ -4,9 +4,14 @@ import ctypes as c
 import ctypes.util
 import os
 from pathlib import Path
+import runpy
 import struct
-import subprocess
 import sys
+
+run_provider = runpy.run_path(str(Path(__file__).with_name("provider_outputs.py")))["run_provider"]
+
+isolated = (sys.platform in ("linux", "win32") and os.getenv("M7_CORE_SANDBOX") != "off")
+print("Testing local audio with", "the shared SDK worker" if isolated else "native core plugins", flush=True)
 
 opus = c.CDLL(str(Path(sys.argv[1]).resolve().with_name("libopus-0.dll"))
               if os.name == "nt" else ctypes.util.find_library("opus"))
@@ -14,6 +19,16 @@ opus.opus_multistream_encoder_create.argtypes = [c.c_int]*4+[c.POINTER(c.c_ubyte
 opus.opus_multistream_encoder_create.restype = c.c_void_p
 opus.opus_multistream_encode.argtypes = [c.c_void_p,c.POINTER(c.c_short),c.c_int,c.POINTER(c.c_ubyte),c.c_int]
 opus.opus_multistream_encoder_destroy.argtypes = [c.c_void_p]
+
+
+def worker(ch, wire, check=False, pcm=False):
+    key = "M7_TEST_OUTPUT" if "--variable" in sys.argv else "M7_TEST_REPORT"
+    outputs = {key: Path(os.environ[key])} if key in os.environ else {}
+    return run_provider([sys.argv[1], "--local-audio-worker", str(ch), *(["--pcm"] if pcm else [])], input=wire,
+                        env=dict(os.environ, SDL_AUDIODRIVER="dummy"), outputs=outputs,
+                        capture_output=True, timeout=5, check=check)
+
+
 def variable():
     # Several changes in one real child, including a >8 channel mapping,
     # different packet durations under the same nominal concealment size,
@@ -43,8 +58,7 @@ def variable():
         finally:
             opus.opus_multistream_encoder_destroy(enc)
     wire += struct.pack("<H", 0xfffc)
-    run = [sys.argv[1],"--local-audio-worker","2"]
-    r = subprocess.run(run,input=wire,capture_output=True,timeout=5)
+    r = worker(2, wire)
     assert r.returncode==0 and r.stdout[0]==2, r.stderr
     for i, (frames, rate) in enumerate(expected):
         samples, stamp, hz, epoch = struct.unpack_from("<QQII",r.stdout,1+i*38)
@@ -54,7 +68,7 @@ def variable():
     for rate,mask,samples,indices in [(1,3,240,[0,1]), (48000,7,240,[0,1]),
                                      (48000,3,0,[0,1]), (48000,3,240,[0,2])]:
         config = struct.pack("<HIQIBBB", 0xfffb,rate,mask,samples,2,1,1)+bytes(indices)
-        r = subprocess.run(run,input=config+struct.pack("<H",0xfffc),capture_output=True,timeout=5)
+        r = worker(2, config+struct.pack("<H",0xfffc))
         assert r.returncode > 0 and b"Opus" in r.stderr, r
     print("Worker renegotiated 1, 4 and 12 channels at 16/24/48 kHz with variable Opus blocks and PLC.")
 
@@ -75,7 +89,7 @@ for ch in [2,6,8]:
         assert n > 0
         pkt = struct.pack('<H',n)+bytes(out[:n]); fmt=struct.pack('<HBBB H',65535,ch,streams,ch-streams,240)+bytes(mapping)
         wire=fmt+pkt+struct.pack('<H',65534)+pkt+struct.pack('<H',65533)+pkt+struct.pack('<H',65532)
-        result=subprocess.run([sys.argv[1],'--local-audio-worker',str(ch)],input=wire,env=dict(os.environ,SDL_AUDIODRIVER='dummy'),capture_output=True,timeout=5,check=True)
+        result = worker(ch, wire, check=True)
         if "--reports" in sys.argv:
             assert len(result.stdout)==123 and result.stdout[0]==2
             for i in range(3):
@@ -92,6 +106,16 @@ for ch in [2,6,8]:
             assert result.stdout[-8:]==struct.pack("<Q",2)
         else:
             assert result.stdout==b'\1'+struct.pack('<Q',2),result.stdout
+        if len(sys.argv) == 2 and isolated:
+            # Playback hands the device process decoded PCM. It must neither
+            # open a second decoder nor trust lengths from the session.
+            record = struct.pack("<i", 240) + bytes(pcm)
+            packet = struct.pack("<H", len(record)) + record
+            result = worker(ch, fmt + packet + struct.pack("<H", 0xfffc), check=True, pcm=True)
+            assert result.stdout == b"\1" + struct.pack("<Q", 1), result
+            assert b"core.tsuki:" not in result.stderr
+            bad = worker(ch, fmt + struct.pack("<HiH", 4, 240, 0xfffc), pcm=True)
+            assert bad.returncode > 0 and b"PCM size" in bad.stderr, bad
         print(f'{ch} channels: decoded and submitted two packets, muted one')
     finally:
         opus.opus_multistream_encoder_destroy(enc)

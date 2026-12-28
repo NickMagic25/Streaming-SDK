@@ -11,7 +11,7 @@ static Policy *open_x11(int fps, int hz, int adaptive, int scheduled, int vsync,
 {
     assert(fps == 60 && hz == 120 && !scheduled);
     assert(adaptive == !!settings[0]);
-    assert(vsync == !adaptive && flags == (vsync ? M7_FIXED_PACING : 0));
+    assert(vsync == !adaptive && flags == (vsync ? M7_FIXED_PACING : M7_FIXED_BUFFER_TIME));
     ++opened;
     return (Policy *)&policy;
 }
@@ -79,8 +79,8 @@ int main(void)
     M7FrameMeta frame = {.tags={12, 1500, 1, 0}};
     for (int adaptive=0; adaptive<=1; ++adaptive) {
         int32_t settings[6] = {adaptive, 1000, 9950, 120, 500, 1};
-        assert(!ml_x11_pacing_open(120, 60, 0, 0, settings, NULL));
-        struct tracker *t = ml_x11_pacing_open(120, 60, !adaptive, !adaptive, settings, &api);
+        assert(!ml_x11_pacing_open(120, 60, 0, 0, settings, 0, NULL));
+        struct tracker *t = ml_x11_pacing_open(120, 60, !adaptive, !adaptive, settings, adaptive, &api);
         assert(t);
         assert(!ml_feedback_enable_logging(t));
         assert(ml_feedback_plan(t, &frame, 98000, 99000, 0, 0, 0, 0, 0) == 105000);

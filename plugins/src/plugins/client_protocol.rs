@@ -80,10 +80,28 @@ fn name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+// Exclusive launch selectors use pairedNameVN. Keep them reserved even
+// when their linked provider is absent. Query claims are case-insensitive.
+fn launch_selector(lowercase: &str) -> bool {
+    let Some((name, version)) = lowercase
+        .strip_prefix("paired")
+        .and_then(|s| s.rsplit_once('v'))
+    else {
+        return false;
+    };
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.bytes().all(|c| c.is_ascii_alphanumeric())
+        && version.parse::<u16>().is_ok()
+}
+
 fn public_query(key: &str) -> bool {
-    name(key)
+    if !name(key) {
+        return false;
+    }
+    let key = key.to_ascii_lowercase();
+    !launch_selector(&key)
         && !matches!(
-            key.to_ascii_lowercase().as_str(),
+            key.as_str(),
             "uniqueid"
                 | "uuid"
                 | "devicename"
@@ -343,7 +361,7 @@ pub(super) fn choices(
         .iter()
         .filter_map(|p| {
             Some(Source {
-                who: p.claimant(),
+                who: p.claimant(""),
                 spec: std::borrow::Cow::Borrowed(p.protocol.as_ref()?),
             })
         })
@@ -517,6 +535,10 @@ impl Protocol {
                             id: &ids[i],
                             version: None,
                             supports: &declared[i],
+                            explicit: false,
+                            stackable: false,
+                            dependencies: &[],
+                            incompatible: &[],
                             incumbent: name.is_empty(),
                         },
                         spec: std::borrow::Cow::Owned(
@@ -551,7 +573,7 @@ impl Protocol {
                     .ok_or("missing client protocol artifact")?;
                 Ok((
                     Source {
-                        who: s.provider.claimant(),
+                        who: s.provider.claimant(""),
                         spec: std::borrow::Cow::Borrowed(spec),
                     },
                     s.config.clone(),
@@ -814,6 +836,21 @@ mod tests {
     }
 
     #[test]
+    fn versioned_launch_selectors_are_reserved_without_a_provider() {
+        for key in ["pairedRoomV3", "PaIrEdGuest2v17", "pairedViewerV65535"] {
+            assert!(!public_query(key), "{key}");
+        }
+        for key in [
+            "pairedRoom",
+            "pairedRoomVersion",
+            "pairedRoomV65536",
+            "paired_RoomV3",
+        ] {
+            assert!(public_query(key), "{key}");
+        }
+    }
+
+    #[test]
     fn bindings_cannot_replace_core_fields_or_add_requests() {
         let query = |field: &str| json!({"on":"launch","field":field,"setting":"mode"});
         let video = |field: &str| json!({"field":field,"setting":"amount"});
@@ -829,6 +866,7 @@ mod tests {
             "RIKEYID",
             "uniqueid",
             "PairedSessionApp",
+            "PairedSeatV1",
             "uuid",
             "corever",
             "mode",
@@ -1096,6 +1134,14 @@ mod tests {
             ],
             [("x", third), ("new", new.clone()), ("old", old.clone())],
         ] {
+            // Conflicting fields stay unclaimed without a support declaration.
+            let unclaimed = stacked(&files).unwrap();
+            assert_eq!(
+                unclaimed.start_query(doc.root_element(), false),
+                "third=auto"
+            );
+            assert!(unclaimed.spec.artwork_revision.is_none());
+
             let p = Protocol::fixtures(&files, &fields(), &["new>old"], &[]).unwrap();
             assert!(p.files.iter().all(|f| f.owner != 0));
             let query = p.start_query(doc.root_element(), false);

@@ -13,13 +13,13 @@ int streaming_players_hud(M7HudFormatV1 format, const M7StreamStats *stats,
         lines.count = content->count;
         memcpy(lines.text, content->text, sizeof lines.text);
     } else {
-        m7_stream_layout(&lines, stats, (int)width, (int)height, fps, codec, combine_drops);
+        m7_stream_layout(&lines, stats, NULL, (int)width, (int)height, fps, codec, combine_drops);
     }
     M7CompactText compact;
     memcpy(compact.policy, content->policy, sizeof compact.policy);
     memcpy(compact.latency, content->latency, sizeof compact.latency);
 
-    int ok = m7_hud_present(format, stats, width, height, fps, codec, &lines, &compact);
+    int ok = m7_hud_present(format, stats, NULL, width, height, fps, codec, &lines, &compact);
     content->count = lines.count;
     memcpy(content->text, lines.text, sizeof content->text);
     memcpy(content->policy, compact.policy, sizeof content->policy);

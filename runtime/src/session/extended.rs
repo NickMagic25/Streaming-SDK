@@ -37,13 +37,12 @@ pub(super) struct Start<'a> {
     pub surround: u32,
     pub attributes: &'a [Attribute],
 }
-pub(super) fn route(version: &str, profile: Profile, extension: bool) -> bool {
+pub(super) fn sunshine(version: &str) -> bool {
     version
         .split('.')
         .nth(3)
         .and_then(|v| v.parse::<i32>().ok())
         .is_some_and(|n| n < 0)
-        && (extension || profile.0 >= 0x10000)
 }
 static STOP: AtomicBool = AtomicBool::new(false);
 static FEATURES: AtomicU32 = AtomicU32::new(0);
@@ -52,7 +51,37 @@ static LIVE: Mutex<Option<Running>> = Mutex::new(None);
 static OUT: Mutex<Option<mpsc::SyncSender<Vec<Message>>>> = Mutex::new(None);
 static RTT: AtomicU32 = AtomicU32::new(0);
 static VAR: AtomicU32 = AtomicU32::new(0);
-static HDR: Mutex<Option<[u8; 26]>> = Mutex::new(None);
+// The negotiated profile describes output capability. An authenticated
+// mode update describes the actual pictures, including SDR on a ten-bit link.
+#[derive(Clone, Copy, Default)]
+enum PictureColor {
+    #[default]
+    Unannounced,
+    Sdr,
+    Pq([u8; 26]),
+}
+impl PictureColor {
+    fn update(&mut self, payload: &[u8]) {
+        match payload {
+            [0, ..] => *self = Self::Sdr,
+            [1, fields @ ..] => {
+                let mut metadata = [0; 26];
+                let len = fields.len().min(metadata.len());
+                metadata[..len].copy_from_slice(&fields[..len]);
+                *self = Self::Pq(metadata);
+            }
+            _ => {}
+        }
+    }
+    fn resolve(self, requested: bool) -> (bool, Option<[u8; 26]>) {
+        match self {
+            Self::Pq(metadata) if requested => (true, Some(metadata)),
+            Self::Unannounced => (requested, None),
+            _ => (false, None),
+        }
+    }
+}
+static HDR: Mutex<PictureColor> = Mutex::new(PictureColor::Unannounced);
 struct Message {
     kind: u16,
     body: Vec<u8>,
@@ -71,7 +100,7 @@ impl Drop for Running {
                 eprintln!("stream worker panicked during cleanup");
             }
         }
-        *HDR.lock().unwrap() = None;
+        *HDR.lock().unwrap() = PictureColor::Unannounced;
         FEATURES.store(0, Ordering::Release);
         unsafe {
             ml_capture_clock_reset();
@@ -107,7 +136,10 @@ pub(super) fn stop() {
 unsafe extern "C" {
     fn ml_capture_clock_reset();
 }
-pub(super) fn start(req: Start<'_>) -> Result<()> {
+pub(super) fn start(
+    worker: &mut crate::plugins::sdk_worker::Builtin,
+    req: Start<'_>,
+) -> Result<()> {
     if active() {
         return Err("a session already owns the transport".into());
     }
@@ -122,18 +154,18 @@ pub(super) fn start(req: Start<'_>) -> Result<()> {
         ml_capture_clock_reset();
     }
     gamestream::ml_stage(4, 0);
-    let n = rtsp::negotiate(&req)?;
+    let n = rtsp::negotiate(worker, &req)?;
     FEATURES.store(n.features, Ordering::Release);
     gamestream::ml_stage(8, 0);
     let (tx, rx) = mpsc::sync_channel(256);
     let (ready, connected) = mpsc::sync_channel(1);
     let peer = SocketAddr::new(req.peer.ip(), n.control);
-    let (token, capture, key) = (n.token, n.capture, req.key);
+    let (token, capture, delivery, key) = (n.token, n.capture, n.delivery, req.key);
     live.workers.push(
         thread::Builder::new()
             .name("session-control".into())
             .spawn(move || {
-                if let Err(e) = control::run(peer, token, key, capture, rx, ready) {
+                if let Err(e) = control::run(peer, token, key, capture, delivery, rx, ready) {
                     failed(&e.to_string());
                 }
             })?,
@@ -180,10 +212,5 @@ pub(super) fn message(kind: u16, body: &[u8], group: u8, delivery: u8) -> bool {
     }
     post(kind, body.to_vec(), group, delivery)
 }
-#[cfg(linux_pyrowave)]
-pub(crate) fn mastering() -> Option<crate::video::Mastering> {
-    HDR.lock().ok()?.map(crate::video::Mastering::from_wire)
-}
-
 #[cfg(test)]
 mod tests;

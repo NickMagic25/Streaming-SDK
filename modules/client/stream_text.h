@@ -4,13 +4,17 @@
 
 // Shared classic HUD rows. Keep platform text rendering out of the collector.
 typedef struct { unsigned count; char text[16][256]; } M7StreamLines;
-static void m7_stream_layout(M7StreamLines *lines, const M7StreamStats *s,
+static void m7_stream_layout(M7StreamLines *lines, const M7StreamStats *s, const M7RemoteStats *remote,
                              int width, int height, unsigned fps, const char *codec,
                              int combineDrops) {
   lines->count = 0;
 #define ROW(...) do { if (lines->count < 16) snprintf(lines->text[lines->count++], sizeof lines->text[0], __VA_ARGS__); } while (0)
   if (!s->duration_us) { ROW("Video stream: %dx%d %u FPS requested (Codec: %s)",width,height,fps,codec); ROW("Collecting frame statistics..."); return; }
   double rate=1000000.0/s->duration_us;
+  // A hosted viewer receives over loopback. Its loss and latency rows describe the remote client.
+  const int hosted = remote && remote->window_ms;
+  char dropped[24]="N/A";
+  if (hosted && remote->sent) snprintf(dropped,sizeof dropped,"%.2f%%",100.*remote->unusable/remote->sent);
   ROW("Video stream: %dx%d %.2f FPS (Codec: %s)",width,height,(s->received+s->missing)*rate,codec);
   if (s->live) ROW("Received video: %.1f Mbps",s->received_mbps);
   else ROW("Received video: N/A (local fixture)");
@@ -23,14 +27,23 @@ static void m7_stream_layout(M7StreamLines *lines, const M7StreamStats *s,
     char network[24]="N/A", pacing[24]="N/A";
     if (s->live && s->received+s->missing)
       snprintf(network,sizeof network,"%.2f%%",100.*s->missing/(s->received+s->missing));
+    if (hosted) snprintf(network,sizeof network,"%s",dropped);
     if (s->decoded) snprintf(pacing,sizeof pacing,"%.2f%%",100.*s->pacing_skips/s->decoded);
-    ROW("Frames dropped: network %s | frame pacing %s",network,pacing);
+    ROW("Frames dropped: %s %s | frame pacing %s",hosted ? "remote client" : "network",network,pacing);
   } else {
-    if (s->live && s->received+s->missing) ROW("Frames dropped by your network connection: %.2f%%",100.*s->missing/(s->received+s->missing));
+    if (hosted) ROW("Remote client: %.2f FPS | Dropped: %s | Repaired: %u",
+                    (remote->sent-remote->unusable)*1000./remote->window_ms,dropped,remote->repaired);
+    else if (s->live && s->received+s->missing) ROW("Frames dropped by your network connection: %.2f%%",100.*s->missing/(s->received+s->missing));
     else ROW("Frames dropped by your network connection: N/A");
     if (s->decoded) ROW("Frames dropped by frame pacing: %.2f%%",100.*s->pacing_skips/s->decoded);
   }
-  if (s->rtt_ms) ROW("Average network latency: %u ms (variance: %u ms)",s->rtt_ms,s->variance_ms);
+  if (hosted) {
+    char trip[24]="N/A", delivery[24]="N/A";
+    if (remote->round_trip_us != UINT32_MAX) snprintf(trip,sizeof trip,"%.1f ms",remote->round_trip_us/1000.);
+    if (remote->delivery_us != UINT32_MAX) snprintf(delivery,sizeof delivery,"%.1f ms",remote->delivery_us/1000.);
+    ROW("Remote network: %s RTT | %s frame receipt | %u recovered | %u keyframe requests",
+        trip,delivery,remote->recoveries,remote->keyframe_requests);
+  } else if (s->rtt_ms) ROW("Average network latency: %u ms (variance: %u ms)",s->rtt_ms,s->variance_ms);
   else ROW("Average network latency: N/A");
   if (s->decode_samples) ROW("Average decoding time: %.2f ms (waiting for the decoder %.2f ms)",s->decode_us/(1000.*s->decode_samples),s->decode_queue_us/(1000.*s->decode_samples));
   if (s->rendered) {

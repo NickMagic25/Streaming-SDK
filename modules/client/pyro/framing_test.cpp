@@ -1,4 +1,4 @@
-// Reproduce the live parser error using the actual Moonlight 7 packet adapter.
+// Reproduce the live parser error using the actual Tsuki packet adapter.
 #include "framing.h"
 #include <cassert>
 

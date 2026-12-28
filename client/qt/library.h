@@ -1,4 +1,5 @@
 #pragma once
+#include "launchplugins.h"
 #include <QByteArray>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -12,12 +13,15 @@ namespace StreamingQt {
 // ui-library-v3: validate the whole authenticated snapshot before publishing
 // it.
 struct LibrarySnapshot {
+  QString key(const QString &field) const { return "library/v1/" + identity + "/" + field; }
   QString identity, name;
   QVariantList games;
   bool idle = false;
   QVariantMap info, providerFields;
   QStringList overflow;
   QString runStamp;
+  // Ephemeral backend projection, never restored from discovery or pcInfo.
+  LaunchPlugin launch;
   // Only the packaged protocol can request extra text. Keep it separate from
   // the host's launch identifiers, display values and local library state.
   // Up to 16 protocol plugins can each request 16 fields and 4 KiB of text.
@@ -151,6 +155,7 @@ struct LibrarySnapshot {
                        QString::fromUtf8(QByteArray::fromHex(meta[i + 5])));
     }
 
+    if (!next.launch.parse(lines, fields)) return false;
     if (!lines.isEmpty() && lines.first().startsWith("fields ")) {
       const auto extra = fields(lines.takeFirst());
       QVariantMap row;

@@ -34,9 +34,15 @@ cp "$examples"/desktop-input.*.json "$examples"/video-source.pattern.json packag
 Keep just the bindings and libraries you want. The split example uses the
 pattern source, and the cursor and menu each use a matching desktop-input
 binding in the same library. Use absolute mouse mode for the cursor. Press
-F8 for the menu. Warm colours can run alone or under Vignette. The
+F8 for the menu. Warm colours and Vignette both declare `picture.effect`
+as stackable. Vignette can run alone, and its optional dependency on Warm
+colours ensures that Warm colours runs first when both are installed. The
 [draw header](../../include/draw_provider.h) describes callback lifetimes
 and borrowed handles.
+
+On Linux and Windows, native draw providers run inside the application.
+Only enable them for code you trust. For a single CLI test, prefix the
+viewer command with `M7_CORE_SANDBOX=off`.
 
 ## Verification
 

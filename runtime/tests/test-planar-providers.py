@@ -34,7 +34,7 @@ def test(executable, root, vulkan, target=NATIVE, runner=None):
         if slot != "video-decode":
             binding["library"] = library
         (plugins / (slot + ".json")).write_text(json.dumps(binding))
-    env = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root / "data"),
+    env = dict(os.environ, M7_CORE_SANDBOX="off", HOME=str(root), XDG_DATA_HOME=str(root / "data"),
                SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
     profiles = {
         "h264": 1, "h264-444": 4,

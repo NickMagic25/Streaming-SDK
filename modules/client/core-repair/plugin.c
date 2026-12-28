@@ -1,12 +1,17 @@
+// Presenter-owned D3D11 operations shared by the SDK broker and native opt-out.
+// The worker supplies bounded timing decisions for the fixed shader passes.
 #define COBJMACROS
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "../repair_provider.h"
-#include "playout.h"
+#include "controller.h"
+#ifndef M7_REPAIR_BROKER
+#define REPAIR_OPEN open_repair
+#endif
 #include <stddef.h>
-#include "shader.h"
+#include "m7_repair_shader.h"
 
 typedef struct {
   ID3D11Texture2D *image;
@@ -20,8 +25,7 @@ typedef struct {
   Texture previous, original, field;
   ID3D11Buffer *phase;
   UINT threshold, texture_epoch;
-  Cadence timing;
-  RepairClock clock;
+  RepairControl control;
   unsigned seen, candidates, dispatched, skipped, paced, projected;
 } Repair;
 
@@ -39,6 +43,7 @@ static void report(const Repair *p) {
 
 static void close_repair(void *context) {
   Repair *p = context;
+  close_control(&p->control);
   report(p);
   release_texture(&p->previous);
   release_texture(&p->original);
@@ -99,8 +104,7 @@ static int allocate(ID3D11Device *dev, Texture *t, D3D11_TEXTURE2D_DESC d, int w
 
 static void reset(void *context) {
   Repair *p = context;
-  p->timing = (Cadence){0};
-  p->clock = (RepairClock){0};
+  reset_control(&p->control);
 }
 
 static int32_t repair(void *context, const M7RepairFrameV1 *f, uint32_t *rtp) {
@@ -108,44 +112,25 @@ static int32_t repair(void *context, const M7RepairFrameV1 *f, uint32_t *rtp) {
   if (!f || f->size < offsetof(M7RepairFrameV1, schedule) || !f->frame || !rtp) return -1;
   if (p->seen && p->seen % 300 == 0) report(p);
   ++p->seen;
-  uint32_t last = p->timing.last.tags[1];
-  uint32_t phase_rtp = 0;
-  M7RepairScheduleV1 *schedule = f->size >= sizeof(*f) ? f->schedule : NULL;
+  uint32_t last = p->control.rtp;
   ID3D11DeviceContext *ctx = f->context;
   ID3D11Texture2D *back = f->back;
   D3D11_TEXTURE2D_DESC d;
   ID3D11Texture2D_GetDesc(back, &d);
   UINT tile = d.Width > 1920 || d.Height > 1080 ? 32 : 16;
-  uint32_t margin = tile == 32 ? 4000 : 2000;
-  int candidate, run;
-  if (schedule) {
-    p->clock.overlap_us = f->size >= sizeof(M7DxgiRepairFrameV1) ?
-        ((const M7DxgiRepairFrameV1 *)f)->overlap_us : 0;
-    RepairSlot slot = repair_slot(&p->clock, f->epoch, f->id, f->frame, schedule->decoded_us,
-                                  f->now_us, f->previous_target_us, schedule->refresh_us,
-                                  p->threshold, margin);
-    schedule->target_us = slot.target;
-    schedule->source_period_us = slot.period;
-    p->paced += slot.target != 0;
-    candidate = slot.candidate;
-    run = slot.run;
-    phase_rtp = slot.phase;
-    p->timing.last = *f->frame;
-    // Keep real history through a short rate change. Cold starts only
-    // need the last original before the first eligible slot.
-    if (!p->clock.tail && p->clock.count < repair_warmup(&p->clock)) return 0;
-  } else {
-    candidate = repair_candidate(&p->timing, f->epoch, f->id, f->frame, p->threshold, &phase_rtp);
-    run = candidate && repair_has_time(f->previous_target_us, f->now_us, phase_rtp-last, margin);
-    if (!f->previous_target_us) {
-      p->timing.count = p->timing.cursor = 0;
-      return 0;
-    }
-  }
+  RepairDecision decision;
+  const int allocated = p->previous.image && p->texture_epoch == f->epoch;
+  if (!decide(&p->control, f, p->threshold, d.Width, d.Height,
+              allocated ? REPAIR_DXGI_READY : REPAIR_DXGI_NEW, &decision)) return -1;
+  p->paced += decision.target != 0;
+  if (!(decision.flags & COPY_ORIGINAL)) return 0;
+  int run = !!(decision.flags & RUN_REPAIR);
+  int candidate = !!(decision.flags & CANDIDATE);
+  uint32_t phase_rtp = decision.phase;
   p->candidates += candidate;
   p->skipped += candidate && !run;
   UINT cols = (d.Width+tile-1)/tile, rows = (d.Height+tile-1)/tile;
-  if (!p->previous.image || p->texture_epoch != f->epoch) {
+  if (!allocated) {
     if (!allocate(p->device, &p->previous, d, 0) || !allocate(p->device, &p->original, d, 0)) return -1;
     D3D11_TEXTURE2D_DESC grid = d;
     grid.Width = cols;
@@ -194,11 +179,15 @@ static int32_t repair(void *context, const M7RepairFrameV1 *f, uint32_t *rtp) {
   return run;
 }
 
+#ifdef M7_REPAIR_BROKER
+const M7MediaV1 *m7_repair_broker(void) {
+#else
 M7_MEDIA_EXPORT const M7MediaV1 *m7_get_media_v1(void) {
+#endif
   static const M7RepairMediaV1 api = {
     .base = {.version = M7_MEDIA_ABI, .size = sizeof(M7RepairMediaV1),
              .id = "core.video-repair.fsr3", .contract = "video-repair/2",
-             .open = open_repair, .close = close_repair, .reset = reset},
+             .open = REPAIR_OPEN, .close = close_repair, .reset = reset},
     .repair = repair
   };
   return &api.base;

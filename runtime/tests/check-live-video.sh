@@ -35,6 +35,10 @@ cd "$sdk"
 dependencies=(bwrap timeout ip Xvnc xdpyinfo xauth python3 vibeshine)
 if [[ $# == 1 && "$1" == --audio ]]; then
     dependencies+=(dbus-daemon pipewire pipewire-pulse wireplumber pactl parec ffmpeg)
+    if ! /usr/bin/python3 -I -c 'import os; os.close(os.memfd_create("stereo.raw"))'; then
+        echo 'Audio fixture requires Python memfd support' >&2
+        exit 2
+    fi
 fi
 for dependency in "${dependencies[@]}"; do
     if [[ ! -x "/usr/bin/$dependency" ]]; then
@@ -58,7 +62,7 @@ if [[ $# == 1 && "$1" == --vaapi-recovery ]]; then
         echo "Missing Intel render node: $render_node" >&2
         exit 2
     fi
-    test_bin=$(CARGO_TARGET_DIR="$target" cargo test --manifest-path runtime/Cargo.toml --lib --locked --offline \
+    test_bin=$(CARGO_TARGET_DIR="$target" cargo test --manifest-path runtime/Cargo.toml -p streaming-client --lib --locked --offline \
         --no-run --message-format=json | /usr/bin/python3 -I -c '
 import json
 import sys

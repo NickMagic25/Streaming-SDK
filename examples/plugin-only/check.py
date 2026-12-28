@@ -28,7 +28,7 @@ FRAME = Y * 3 // 2
 LEVELS = "core.video-filter.levels"
 WARM = "core.video-draw.warm"
 MARKER = "core.video-filter.marker"
-SIGNED = "moonlight.shadow-lift"
+SIGNED = "tsuki.shadow-lift"
 
 
 def check(condition, reason):
@@ -273,7 +273,7 @@ def filters(test, raw, packet, offline):
 def signed_operations(test, levels, frame):
     empty = test.empty
     # Independent signed operations come from the offline SDK collection.
-    installed = test.manage(empty, "install", "moonlight:collection", SIGNED)
+    installed = test.manage(empty, "install", "tsuki:collection", SIGNED)
     check(not installed["installed"][0]["enabled"], "install enabled the operation")
     with test.running(empty, frame, frame):
         test.manage(empty, "enable", SIGNED)
@@ -313,7 +313,7 @@ def providers(test, levels, frame):
     # This package has a noisy entry point that advertises a bad ABI.
     # Discovering, installing and changing an unrelated signed operation
     # must all succeed without touching that entry point.
-    installed = test.manage(invalid, "install", "moonlight:collection", SIGNED)
+    installed = test.manage(invalid, "install", "tsuki:collection", SIGNED)
     check(not installed["installed"][0]["enabled"], "unexpected opt-in")
     test.manage(invalid, "uninstall", SIGNED)
     failed = test.run(invalid, pixels=frame, status=2)

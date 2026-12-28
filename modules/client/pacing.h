@@ -17,6 +17,7 @@ uint64_t ml_pace_plan_with_proposal(Policy *, const M7FrameMeta *, uint64_t, uin
 void ml_pace_timed_ready(Policy *, uint64_t id, uint64_t decodeEnd, uint64_t ready,
                          uint64_t displayLead, uint64_t observed);
 void ml_pace_gpu_service(Policy *, uint64_t decode, uint64_t draw, uint64_t observed);
+int ml_pace_can_recover(const Policy *);
 uint64_t ml_pace_queue_horizon(Policy *, uint64_t now);
 void ml_pace_prepared(Policy *, uint64_t start, uint64_t finish);
 void ml_pace_commit(Policy *, uint64_t, uint64_t, int, int, uint64_t);

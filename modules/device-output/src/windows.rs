@@ -17,6 +17,7 @@ pub struct Response {
     pub point: POINT,
     pub record: POINTER_TYPE_INFO,
 }
+#[cfg(feature = "host")]
 pub(crate) fn valid(request: &Request, out: &Response) -> bool {
     let [left, top, right, bottom] = request.bounds;
     let inside = |p: POINT| (left..right).contains(&p.x) && (top..bottom).contains(&p.y);

@@ -9,6 +9,68 @@ const COMMON: &str = "94c65fd364d17b223f00a8763c9a5d94a66cb8dd";
 const ENET: &str = "98dbb897ac4a7208038e0782cddedf89dcf0723a";
 const NANORS: &str = "a9b1636f9c98dbfdd0daeaf6982ccd24d1c30f29";
 
+// Build the worker separately from the client so its executable depends only
+// on the SDK's minimal system runtime. Embed it for portable and offline use.
+// Use the workspace lock but an independent target directory to avoid waiting
+// on the parent Cargo process or mixing host and target artifacts.
+fn build_worker(root: &Path, windows: bool) {
+    println!("cargo:rerun-if-changed=multiseat");
+    println!("cargo:rerun-if-changed=launch-sdk");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let target = env::var("TARGET").expect("worker target");
+    let multiseat = env::var_os("CARGO_FEATURE_MULTISEAT").is_some();
+    // The Windows build sets an absolute CARGO_TARGET_DIR. Nesting a second
+    // Cargo tree under OUT_DIR exceeds Ninja's path limit during Opus's
+    // CMake probes. Keep distinct images for the two feature sets.
+    let output = if windows {
+        env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| {
+                root.ancestors()
+                    .find(|p| p.ends_with("build"))
+                    .unwrap_or(root)
+                    .to_owned()
+            })
+            .join(if multiseat { "worker-ms" } else { "worker" })
+    } else {
+        root.join("core-worker")
+    };
+    let features = if multiseat {
+        "worker-image,multiseat"
+    } else {
+        "worker-image"
+    };
+    let status = Command::new(env::var_os("CARGO").expect("Cargo"))
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--offline",
+            "-p",
+            "tsuki-core-worker",
+            "--features",
+            features,
+            "--target",
+            &target,
+            "--target-dir",
+        ])
+        .arg(&output)
+        .status()
+        .expect("build SDK worker");
+    assert!(status.success(), "could not build the isolated core worker");
+    let exe = if windows {
+        "tsuki-core-worker.exe"
+    } else {
+        "tsuki-core-worker"
+    };
+    println!(
+        "cargo:rustc-env=TSUKI_CORE_IMAGE={}",
+        output.join(&target).join("release").join(exe).display()
+    );
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=MOONLIGHT_COMMON_CHECKOUT");
     println!("cargo:rerun-if-changed=native");
@@ -85,6 +147,33 @@ fn main() {
         .file("native/transport.c")
         .file("native/wayland_feedback.c");
     println!("cargo:rustc-check-cfg=cfg(linked_decoder)");
+    if windows || linux {
+        build_worker(&root, windows);
+        let shader = root.join("m7_repair_shader.h");
+        let generated = Command::new("cmake")
+            .arg(if windows {
+                "-DM7_WINDOWS=1"
+            } else {
+                "-DM7_WINDOWS=0"
+            })
+            .arg(format!("-DM7_OUTPUT={}", shader.display()))
+            .args(["-P", "../modules/client/core-repair/shader.cmake"])
+            .status()
+            .expect("generate the trusted repair shader");
+        assert!(generated.success());
+        bridge
+            .include(&root)
+            .include("../modules/client")
+            .file("../modules/client/repair_broker.c");
+    }
+    if linux {
+        bridge
+            .file("native/local_video.c")
+            .file("../plugins/native/plugin_sandbox.c")
+            .file("../plugins/native/plugin_worker.c")
+            .include("../client/include");
+        println!("cargo:rerun-if-changed=../plugins/native");
+    }
     if shared_transport.is_none() {
         println!("cargo:rustc-cfg=linked_decoder");
         bridge.file("../modules/client/decoder.c");
@@ -166,6 +255,9 @@ fn main() {
         if sdl_presenter {
             cpp.file("native/sdl_timing.cpp");
         }
+        if linux || windows {
+            cpp.file("../modules/client/pacing_broker.cpp");
+        }
         cpp.cpp(true)
             .std("c++17")
             .flag_if_supported("-O2")
@@ -178,17 +270,20 @@ fn main() {
             .compile("moonlight_stream_stats");
     }
     if sdl_presenter {
+        // The repair broker stays in the runtime when a modular build moves
+        // the SDL HUD and drawing code into the shared renderer.
+        if linux {
+            bridge.includes(
+                pkg_config::probe_library("gl")
+                    .expect("OpenGL development files")
+                    .include_paths,
+            );
+        }
         if shared_transport.is_none() {
             bridge
                 .file("native/sdl_hud.c")
                 .file("../modules/client/draw_gl.c");
-            if linux {
-                bridge.includes(
-                    pkg_config::probe_library("gl")
-                        .expect("OpenGL development files")
-                        .include_paths,
-                );
-            } else if macos {
+            if macos {
                 println!("cargo:rustc-link-lib=framework=OpenGL");
                 println!("cargo:rustc-link-lib=framework=VideoToolbox");
             } else if android {
@@ -204,7 +299,7 @@ fn main() {
         );
     }
     if windows {
-        bridge.file("native/dxgi.c");
+        bridge.define("M7_DXGI_BROKER", None).file("native/dxgi.c");
         bridge.includes(sdl_includes(true).unwrap()).includes(
             pkg_config::probe_library("libswscale")
                 .unwrap()
@@ -236,9 +331,7 @@ fn main() {
             bridge.include(dir);
         }
     }
-    bridge
-        .warnings_into_errors(true)
-        .compile("moonlight_7_native");
+    bridge.warnings_into_errors(true).compile("tsuki_native");
     if let Some(transport) = &shared_transport {
         let target = transport.parent().unwrap();
         println!("cargo:rerun-if-changed=../modules/build-media.py");

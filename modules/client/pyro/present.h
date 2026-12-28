@@ -27,6 +27,7 @@ int m7_display_readback(M7Display *, const uint8_t *, size_t,
                         uint8_t *planes, size_t capacity);
 // Copy a complete tightly packed planar picture. No data outlives this call.
 int m7_display_upload(M7Display *, const uint8_t *planes, size_t length);
+int m7_display_can_overlap_decode(const M7Display *);
 int m7_display_decode(M7Display *, const uint8_t *, size_t,
                       const M7PyroPacket *, size_t, uint32_t);
 void m7_display_hud_scale(M7Display *, unsigned percent);

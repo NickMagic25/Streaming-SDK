@@ -5,22 +5,22 @@
 Each workflow checks out the application and its pinned SDK at the same source
 revision in every job. Application releases are independent of module releases.
 
-* **Nightly** checks main daily. A new application revision triggers read-only
+* **Pre-Release** checks main daily. A new application revision triggers read-only
   platform builds. The publisher checks the exact inventory and formats. Only
   a changed SHA-256 or contract advances a module version. Identical rebuilds
   leave the entire catalog alone. There are no per-build snapshot assets.
 * **Stable** starts with a signed empty catalog. The app keeps its bundled
-  modules until a maintainer chooses a tested Nightly. In the module repository
+  modules until a maintainer chooses a tested Pre-Release. In the module repository
   open **Actions → Core module releases → Run workflow** on main. Select
-  **stable** and enter the numeric Nightly ID from the release. Promotion checks
-  the current signed Nightly, contracts and payload hashes and signs those exact
+  **stable** and enter the numeric Pre-Release ID from the release. Promotion checks
+  the current signed Pre-Release, contracts and payload hashes and signs those exact
   bytes for Stable. An outdated ID fails. No timer promotes a build.
 * **Verify** rebuilds main on new runners and compares each target with the
-  signed Nightly without publishing or accessing signing keys. Run it while
-  main matches the Nightly source to check reproducibility. Compiler, linker
+  signed Pre-Release without publishing or accessing signing keys. Run it while
+  main matches the Pre-Release source to check reproducibility. Compiler, linker
   and dependency changes can legitimately affect output bytes.
 
-The tags are `modules-nightly` and `modules-stable`. Their Git commits belong
+The tags are `modules-pre-release` and `modules-stable`. Their Git commits belong
 to the distribution repository. The signed `latest.json` records the application
 source commit. Each app embeds the corresponding repository, public keys,
 contracts and targets in `updates/channels.json`. Each distribution repository

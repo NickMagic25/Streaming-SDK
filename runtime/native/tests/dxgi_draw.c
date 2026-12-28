@@ -114,6 +114,7 @@ int ml_comp_stat(Composition *c, uint64_t *a, uint64_t *b, LUID *l, UINT *s) { (
 void ml_stats_start(uint64_t a, const int32_t *b) { (void)a; (void)b; }
 void ml_stats_read(uint64_t a, M7StreamStats *b) { (void)a; memset(b, 0, sizeof(*b)); }
 void ml_stats_render(uint64_t a, uint64_t b, uint64_t c, uint64_t d, int e, int f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; }
+void ml_stats_remote_read(uint64_t a, M7RemoteStats *b) { (void)a; memset(b, 0, sizeof(*b)); }
 M7RepaintStats ml_stats_repaint(void) { return (M7RepaintStats){0}; }
 void ml_stats_append_repaint(char *a, size_t b, const M7RepaintStats *c, int d) { (void)a; (void)b; (void)c; (void)d; }
 void ml_stats_compact_score(const M7PolicyStats *a, const M7PacingScore *b, const M7DisplayHud *c, const M7CaptureStats *d,
@@ -151,6 +152,14 @@ static long submit(uint64_t id, const uint8_t *yuv, int real, int hdr, int overl
   return hr;
 }
 
+static int fixed_mode(void *policy, const int32_t caps[9], uint8_t result[3]) {
+  (void)policy;
+  assert(!caps[0] && !caps[1] && !caps[2]);
+  result[0] = result[1] = M7_DXGI_FIXED;
+  result[2] = 0;
+  return 1;
+}
+
 int main(void) {
   WNDCLASSW wc = {.lpfnWndProc = DefWindowProcW, .lpszClassName = L"m7-draw-test"};
   RegisterClassW(&wc);
@@ -158,7 +167,7 @@ int main(void) {
   assert(window);
   const uint8_t layout[6] = {130, 1, 2, 3, 0, 0};
   // 10-bit 4:2:0 PyroWave without pacing, V-Sync off.
-  view = ml_dxgi_open(NULL, 0x40000, 0, NULL, NULL, W, H, 60, 0, 0, 0, layout, NULL, 0);
+  view = ml_dxgi_open(NULL, 0x40000, 0, NULL, NULL, 0, W, H, 60, 0, 0, 0, layout, NULL, 0, NULL, fixed_mode);
   if (!view) return 2;
   assert(view->ten && !view->full && view->planar10_gpu);
   uint16_t pixels[W * H * 3 / 2];

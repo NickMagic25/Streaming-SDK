@@ -1,7 +1,7 @@
 // Session-owned D3D11 presenter. Correlate feedback by Presentation Manager
 // present ID or DXGI PresentCount, never by proximity to CPU enqueue time.
 #define COBJMACROS
-#include "repair_planning.h"
+#include "../../modules/client/dxgi_planning.h"
 #include <SDL3/SDL.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "dxgi_blit.h"
+#include "dxgi_local.h"
 #include "composition.h"
 #include "fixed_handoff.h"
 #include "dxgi_refresh_estimate.h"
@@ -70,6 +71,7 @@ typedef struct {
   struct SwsContext *convert;
   uint8_t *packed;
   VideoBlit blit;
+  LocalTexture local;
   DrawStage draws;
   ID3D11RenderTargetView *target;
   UINT out_w, out_h, swap_flags;
@@ -279,6 +281,7 @@ void ml_dxgi_close(Presenter *p) {
   if (p->adapter) IDXGIAdapter_Release(p->adapter);
   hud_close(&p->hud);
   if (p->policy) p->pace->close(p->policy);
+  local_close(&p->local);
   blit_close(&p->blit);
   draw_stage_close(&p->draws);
   if (p->upload_done)
@@ -371,24 +374,18 @@ static int colour(Presenter *p, int hdr) {
           (hdr ? *hdr_planar == 1 : p->planar10_gpu) ? ", GPU 10-bit conversion" : "");
   return 1;
 }
-static void hud_stats(void *ctx,uint64_t now,M7StreamStats *stream,M7CaptureStats *capture,M7CompactText *compact,char *text,size_t size) {
-  Presenter *p=ctx; M7PolicyStats stats = {0};
-  *capture = (M7CaptureStats){0};
-  if (size) text[0] = 0;
-  if (p->pace) p->pace->snapshot(p->policy,now,&stats,text,size);
+static void hud_stats(void *ctx,uint64_t now,M7StreamStats *stream,M7CaptureStats *capture,
+                      M7CompactText *compact,char *text,size_t size,const void **picture) {
+  Presenter *p=ctx;
+  M7DxgiPanel panel = m7_dxgi_read_panel(p->pace,p->policy,now,text,size,picture != NULL);
+  *capture = panel.capture;
   ml_stats_read(now,stream);
-  M7CaptureWindow window;
-  int have_window = 0;
-  if (m7_pacing_has_capture_window(p->pace))
-    have_window = p->pace->capture_stats_with_window(p->policy,now,capture,&window);
-  else if (p->pace)
-    p->pace->capture_stats(p->policy,now,capture);
   int32_t flip_delay = p->comp && p->vrr_active ? m7_vrr_submit_to_flip(&p->timing.fixed,now) : -1;
   // Only replace HUD values. The timing feed keeps the coverage budget.
-  if (p->vrr_active) m7_pacing_effective_plan(p->pace,p->policy,&stats);
+  if (p->vrr_active) m7_pacing_effective_plan(p->pace,p->policy,&panel.stats);
   M7PacingScore score = {0};
-  ml_stats_compact_score(&stats,m7_pacing_score(p->pace,p->policy,now,&score) ? &score : NULL,
-                         NULL,capture,have_window ? &window : NULL,flip_delay,compact);
+  ml_stats_compact_score(&panel.stats,m7_pacing_score(p->pace,p->policy,now,&score) ? &score : NULL,
+                         NULL,capture,panel.have_window ? &panel.window : NULL,flip_delay,compact);
   if (p->one_pending) snprintf(compact->policy,sizeof compact->policy,"Fixed ULLM: %s\n",
       p->qualifying ? "waiting for matched flips" : "one pending frame maximum");
   if (p->control) snprintf(compact->policy,sizeof compact->policy,"Fixed Composition control (no display gate)\n");
@@ -397,6 +394,7 @@ static void hud_stats(void *ctx,uint64_t now,M7StreamStats *stream,M7CaptureStat
     p->pace->repaint_stats(p->policy,&repaint);
   ml_stats_append_repaint(compact->policy,sizeof compact->policy,&repaint,0);
   ml_stats_append_repaint(text,size,&repaint,1);
+  if (picture) *picture = panel.defer_graph ? p->pace->capture_graph(p->policy,now) : panel.picture;
 }
 static const void *hud_capture(void *ctx,uint64_t now) {
   Presenter *p = ctx;
@@ -405,7 +403,10 @@ static const void *hud_capture(void *ctx,uint64_t now) {
 void ml_dxgi_bind_hud(Presenter *p, M7HudFormatV1 format) {
   p->hud.format = format;
 }
-Presenter *ml_dxgi_open(SDL_Window *win, int fmt, int hdr, const M7PacingV1 *pace, const int32_t *settings,unsigned W,unsigned H,int fps,int vsync,int pacing,int ultra_low_latency,const uint8_t layout[6],const void *font,unsigned font_len) {
+typedef int (*ChooseMode)(void *policy, const int32_t caps[9], uint8_t result[3]);
+
+Presenter *ml_dxgi_open(SDL_Window *win, int fmt, int hdr, const M7PacingV1 *pace, const int32_t *settings,int fixed_budget,unsigned W,unsigned H,int fps,int vsync,int pacing,int ultra_low_latency,const uint8_t layout[6],const void *font,unsigned font_len,
+                        void *policy, ChooseMode choose) {
   HWND hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
   if (!hwnd)
     return NULL;
@@ -454,10 +455,30 @@ Presenter *ml_dxgi_open(SDL_Window *win, int fmt, int hdr, const M7PacingV1 *pac
   p->control = ultra_low_latency == M7_COMPOSITION_CONTROL;
   const char *composition = getenv("MOONLIGHT_VRR_COMPOSITION");
   const int allow_composition = !composition || strcmp(composition, "0") != 0;
-  p->ullm_rate_limit_hz = m7_ullm_rate_limit_hz(want_vrr, ultra_low_latency, vsync, fps, p->hz,
-                                              tearing, p->output_matched, allow_composition);
-  M7PresentMode mode = m7_present_mode(want_vrr, pace ? ultra_low_latency : M7_ULLM_OFF, vsync, fps, p->hz,
-                                      tearing, p->output_matched, guarded, allow_composition);
+  const int32_t caps[9] = {want_vrr, pace ? ultra_low_latency : M7_ULLM_OFF, !!vsync, !!tearing,
+                           !!p->output_matched, !!guarded, allow_composition, fps, p->hz};
+  uint8_t choice[3];
+  if (!choose || !choose(policy, caps, choice) || choice[0] > M7_COMPOSITION_FIXED ||
+      choice[1] > M7_DXGI_VRR_TEARING || choice[2] > 1) {
+    hr = E_FAIL;
+    goto end;
+  }
+  // A worker can select only paths qualified by this output and user settings.
+  for (int i = 0; i < 2; ++i) {
+    M7PresentMode m = (M7PresentMode)choice[i];
+    if (m == M7_DXGI_FIXED) continue;
+    if (!p->output_matched || fps <= 0 || fps > p->hz ||
+        (m7_mode_uses_vrr(m) && !(want_vrr && tearing)) ||
+        (m == M7_DXGI_VRR_TEARING ? vsync : !vsync) ||
+        (m == M7_DXGI_VRR_GUARDED && !guarded) ||
+        (m == M7_COMPOSITION_VRR && (!allow_composition || fps >= p->hz)) ||
+        (m == M7_COMPOSITION_FIXED && (!allow_composition || !pace || !ultra_low_latency))) {
+      hr = E_FAIL;
+      goto end;
+    }
+  }
+  p->ullm_rate_limit_hz = choice[2] ? p->hz : 0;
+  M7PresentMode mode = (M7PresentMode)choice[0];
   DXGI_SWAP_CHAIN_DESC1 desc = {0};
   RECT client;
   if (!GetClientRect(p->hwnd, &client) || client.right <= client.left || client.bottom <= client.top) {
@@ -481,8 +502,7 @@ Presenter *ml_dxgi_open(SDL_Window *win, int fmt, int hdr, const M7PacingV1 *pac
     hr = ml_comp_open(p->dev, p->hwnd, desc.Format, desc.Width, desc.Height, &p->comp);
     if (FAILED(hr)) {
       fprintf(stderr, "[pacing] composition unavailable (0x%08lx); using DXGI fallback\n", (unsigned long)hr);
-      mode = m7_present_mode(want_vrr, ultra_low_latency, vsync, fps, p->hz,
-                             tearing, p->output_matched, guarded, 0);
+      mode = (M7PresentMode)choice[1];
     }
   }
   if (p->control && (!p->comp || mode != M7_COMPOSITION_FIXED)) {
@@ -553,6 +573,7 @@ Presenter *ml_dxgi_open(SDL_Window *win, int fmt, int hdr, const M7PacingV1 *pac
       p->one_pending = p->qualifying = 1;
       fprintf(stderr,"[handoff] fixed-refresh ULLM; qualifying synchronized Composition, period %llu us\n", (unsigned long long)p->period_us);
     }
+    if (fixed_budget) fixed_options |= M7_FIXED_BUFFER_TIME;
     p->policy = pace->open(fps, p->hz, p->vrr_active, p->comp != NULL, vsync, fixed_options, settings);
     if (!p->policy) { hr = E_OUTOFMEMORY; goto end; }
     pace->capture_reader(p->policy, ml_capture_clock);
@@ -754,9 +775,10 @@ unsigned ml_dxgi_points(Presenter *p,uint64_t now,M7GraphFrame *out,unsigned n) 
 int ml_dxgi_timing(Presenter *p, M7TimingSnapshot *out, size_t size) {
   if (size != sizeof(*out)) return 0;
   *out = m7_snapshot(&p->timing, clock_us(p), timing_path(p), p->fps, p->hz, p->epoch);
-  if (p->pace) p->pace->snapshot(p->policy,out->observed_us,&out->policy,NULL,0);
+  M7DxgiPanel panel = m7_dxgi_read_panel(p->pace,p->policy,out->observed_us,NULL,0,0);
+  out->policy = panel.stats;
+  out->capture = panel.capture;
   ml_stats_read(out->observed_us,&out->stream);
-  if (p->pace) p->pace->capture_stats(p->policy,out->observed_us,&out->capture);
   return 1;
 }
 // Keep in sync with diagnostics::Sample (backend-private, not the pacing ABI).
@@ -916,6 +938,22 @@ static HRESULT draw_video(Presenter *p, const uint8_t *yuv, uint64_t id, int ver
   return draw;
 }
 
+// Caller-owned for the duration of one plan. This runs on the same D3D
+// thread as submit and must not query the pacing policy recursively.
+typedef struct {
+  Presenter *presenter;
+  const uint8_t *yuv;
+  uint64_t id;
+  int verify, generated, done;
+  HRESULT result;
+} OriginalDraw;
+
+static void draw_original(void *context) {
+  OriginalDraw *d = context;
+  d->result = draw_video(d->presenter, d->yuv, d->id, d->verify, d->generated, d->presenter->target);
+  d->done = 1;
+}
+
 void *ml_dxgi_device(Presenter *p) { return p->dev; }
 
 // Private Rust bridge. Only the plugin's synchronous callback sees the
@@ -925,6 +963,13 @@ typedef struct {
   M7RepairFn run;
   int32_t result;
 } RepairInput;
+
+int ml_dxgi_shared_open(Presenter *p, HANDLE handle, uint8_t gray) {
+  return !p->ten && local_open(&p->local, p->dev, handle, p->width, p->height,
+                               p->out_w, p->out_h, gray);
+}
+int ml_dxgi_shared_acquire(Presenter *p) { return local_acquire(&p->local); }
+int ml_dxgi_shared_release(Presenter *p) { return local_release(&p->local); }
 
 long ml_dxgi_submit(Presenter *p, const uint8_t *yuv, uint64_t id, int overlay, int verify_upload,
                     const M7FrameMeta *frame, uint64_t decoded,TraceSample *sample, RepairInput *repair,
@@ -984,42 +1029,68 @@ long ml_dxgi_submit(Presenter *p, const uint8_t *yuv, uint64_t id, int overlay, 
   // A generated picture has no source time, so FSR must not see it.
   int repairing = repair && !generated && !verify_upload && p->pace && !p->one_pending &&
                   (p->vrr_active || p->pacing || p->comp);
-  uint64_t target = p->pace && !repairing ?
-      p->pace->plan(p->policy, frame, decoded, now, &latch) : now;
+  const int full_range = !!(meta[2] & 2);
+  const int change_colour = !generated && ((int)meta[3] != p->active_hdr || full_range != p->full_range);
+  OriginalDraw original = {p, yuv, id, verify_upload, generated, 0, S_OK};
+  uint64_t target = now;
+  if (p->pace && !repairing) {
+#ifdef M7_DXGI_BROKER
+    // The planar draw can use a fresh upload or planes already populated
+    // by the decoder. Keep CPU conversion and colour changes in order.
+    if (p->ten && !change_colour && !verify_upload && !p->local.acquired && planar_ready(p))
+      target = m7_pacing_plan_during(p->pace, p->policy, frame, decoded, now, &latch,
+                                     draw_original, &original);
+    else
+#endif
+      target = p->pace->plan(p->policy, frame, decoded, now, &latch);
+  }
   p->planned += p->pace != NULL;
   p->tagged += !!meta[2];
-  const int full_range = !!(meta[2] & 2);
   // Generated pictures repeat the last real one, colour included. Their empty
   // metadata must not switch an HDR stream to SDR and back.
-  if (!generated && ((int)meta[3] != p->active_hdr || full_range != p->full_range)) {
+  if (change_colour) {
     p->full_range = full_range;
     if (!colour(p, !!meta[3])) return E_FAIL;
   }
-  HRESULT draw = draw_video(p, yuv, id, verify_upload, generated, p->target);
-  if (FAILED(draw)) return draw;
+  if (p->local.acquired) {
+    if (generated || yuv || verify_upload) return E_INVALIDARG;
+    local_draw(&p->local, &p->blit, p->ctx, p->target, p->out_w, p->out_h);
+  } else {
+    if (!original.done) draw_original(&original);
+    if (FAILED(original.result)) return original.result;
+  }
   M7RepairScheduleV1 schedule = {.decoded_us = sample->decoded_us, .refresh_us = (uint32_t)p->period_us};
   uint64_t overlap = m7_repair_overlap_us(p->repair_hold, frame->reassembled_us, frame->decode_submit_us);
   if (!generated) p->repair_hold = (M7RepairHold){0};
   if (repairing) {
     // Borrow the original RGB surface. Direct PyroWave planes have no
     // readable CPU copy. Never wait for a future decode or read pixels back.
-    M7DxgiRepairFrameV1 args = {
-      .base = {
-        .size = sizeof(args), .epoch = p->epoch, .id = id, .frame = frame,
-        .context = p->ctx, .back = p->back, .target = p->target,
-        .previous_target_us = p->last_repair_target, .now_us = clock_us(p),
-        .schedule = p->comp && p->vrr_active ? &schedule : NULL
+    M7DxgiDeadline deadline = {0};
+    M7DxgiBatch batch = {
+      .input = {
+        .base = {
+          .size = sizeof(M7DxgiRepairFrameV1), .epoch = p->epoch, .id = id, .frame = frame,
+          .context = p->ctx, .back = p->back, .target = p->target,
+          .previous_target_us = p->last_repair_target, .now_us = clock_us(p),
+          .schedule = p->comp && p->vrr_active ? &schedule : NULL
+        },
+        .overlap_us = overlap
       },
-      .overlap_us = overlap
+      .decoded = decoded, .now = now, .refresh = p->period_us, .deadline = &deadline
     };
-    repair->result = repair->run(repair->context, &args.base, &sample->repair_rtp);
+#ifdef M7_DXGI_BROKER
+    // On the CPU conversion path, combining the requests reduced the
+    // number of waits but increased overall frame preparation time.
+    if (p->ten && planar_ready(p)) m7_pacing_bind_batch(&batch, p->pace, p->policy);
+#endif
+    repair->result = repair->run(repair->context, &batch.input.base, &sample->repair_rtp);
     if (repair->result == 1) {
       sample->interpolated = 1;
       ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &p->target, NULL);
       ID3D11DeviceContext_PSSetShader(p->ctx, p->blit.ps, NULL, 0);
     }
-    target = m7_plan_repair(p->pace, p->policy, frame, decoded, now, &latch,
-                            repair->result, sample->repair_rtp, p->period_us, &schedule);
+    target = m7_dxgi_finish_plan(p->pace, p->policy, &batch, repair->result,
+                                sample->repair_rtp, &latch, &schedule);
     // Preserve spacing for the first native slot after rate lock ends.
     if (p->repair_paced && p->last_repair_target && target < p->last_repair_target + p->period_us)
       target = p->last_repair_target + p->period_us;
@@ -1049,6 +1120,10 @@ long ml_dxgi_submit(Presenter *p, const uint8_t *yuv, uint64_t id, int overlay, 
   }
   hud_draw(&p->hud, &p->timing, p->dev, p->ctx, p->out_w, p->out_h, overlay, p->native_hdr,
            timing_path(p), p->fps, p->hz, p->epoch, clock_us(p), p->layout);
+  if (p->local.acquired) {
+    HRESULT finish = local_finish(&p->local, &p->blit, p->dev, p->ctx, p->back);
+    if (FAILED(finish)) return finish;
+  }
   if (p->comp) {
     ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 0, NULL, NULL);
     ID3D11DeviceContext_Flush(p->ctx);

@@ -122,7 +122,7 @@ fn due_time_and_operator_changes_are_durable_and_scoped() -> Result<()> {
 fn retired_feeds_keep_policy_and_discard_old_offers() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("schedule.json");
-    for (old, new) in [("canary", "nightly"), ("pre-release", "stable")] {
+    for (old, new) in [("canary", "pre-release"), ("nightly", "pre-release")] {
         let state = json!({"channel":old, "mode":"check", "last_check":1, "next_check":2,
             "results":{"old":{"available":"2.0.0","error":null}}});
         fs::write(&file, state.to_string()).unwrap();

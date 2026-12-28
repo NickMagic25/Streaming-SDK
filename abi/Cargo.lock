@@ -703,6 +703,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "moonlight-launch-sdk"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vibeshine-sdk",
+]
+
+[[package]]
+name = "moonlight-multiseat"
+version = "1.0.0"
+dependencies = [
+ "moonlight-launch-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -861,6 +879,12 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-error"
@@ -1344,9 +1368,13 @@ dependencies = [
  "httparse",
  "libc",
  "mdns-sd",
+ "moonlight-launch-sdk",
+ "moonlight-multiseat",
  "openssl",
  "pkg-config",
+ "qrcode",
  "roxmltree",
+ "rustix",
  "sdl3",
  "semver",
  "serde",
@@ -1361,6 +1389,8 @@ dependencies = [
  "streaming-usbip",
  "tempfile",
  "tsuki-sdk",
+ "vibeshine-sdk-sandbox",
+ "vibeshine-sdk-security",
  "windows",
  "windows-sys 0.61.2",
  "zip",
@@ -1449,8 +1479,10 @@ name = "streaming-plugins"
 version = "1.0.0"
 dependencies = [
  "cc",
+ "flate2",
  "hex",
  "libc",
+ "moonlight-launch-sdk",
  "openssl",
  "roxmltree",
  "rustix",
@@ -1464,7 +1496,10 @@ dependencies = [
  "streaming-updates",
  "tempfile",
  "ureq",
+ "vibeshine-sdk",
+ "vibeshine-sdk-security",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -2162,6 +2197,7 @@ dependencies = [
  "arbitrary",
  "crc32fast",
  "crossbeam-utils",
+ "flate2",
  "indexmap",
  "memchr",
 ]

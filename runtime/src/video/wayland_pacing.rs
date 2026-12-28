@@ -17,6 +17,7 @@ unsafe extern "C" {
         vsync: i32,
         pacing: i32,
         vrr: *const i32,
+        fixed_budget: i32,
         table: *const c_void,
     ) -> *mut c_void;
     fn ml_feedback_schedule(
@@ -26,7 +27,8 @@ unsafe extern "C" {
         ullm: i32,
         pacing: i32,
         vrr: *const i32,
-        path: *const c_char,
+        fixed_budget: i32,
+        stack: *mut c_void,
         table: *const c_void,
     ) -> i32;
     pub(super) fn ml_feedback_plan(
@@ -113,7 +115,8 @@ impl Request {
         }
         let options = self.presentation.unwrap_or_default();
         let hz = display_hz(window);
-        let settings = self.vrr.map_or([0; 6], |v| v.0);
+        let settings = self.vrr.map_or([0; 6], |v| v.for_stream(mode.fps));
+        let fixed_budget = self.vrr.is_some_and(VrrSettings::fixed_budget);
         let mut plugin = self.loaded.borrow_mut();
         if plugin.is_none()
             && let Some(selected) = &self.plugin
@@ -153,6 +156,7 @@ impl Request {
                     options.vsync.into(),
                     options.pacing.into(),
                     settings.as_ptr(),
+                    fixed_budget.into(),
                     policy.table(),
                 )
             };
@@ -185,9 +189,10 @@ impl Request {
                 self.ullm.into(),
                 options.pacing.into(),
                 settings.as_ptr(),
+                fixed_budget.into(),
                 plugin
                     .as_ref()
-                    .map_or(std::ptr::null(), PacingPlugin::planner),
+                    .map_or(std::ptr::null_mut(), PacingPlugin::stack),
                 plugin
                     .as_ref()
                     .map_or(std::ptr::null(), PacingPlugin::table),

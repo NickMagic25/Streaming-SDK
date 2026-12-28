@@ -32,6 +32,8 @@ if [[ -n ${1:-} ]]; then
   done
   cp "$scratch/cushion.so" "$scratch/both/core.vrr.cushion.so"
   cp client/examples/pacing/video-pacing.cushion.json "$scratch/both/"
+  # The stock package is exclusive. Opt in only for this stacked fixture.
+  sed -i 's/"video-pacing":"exclusive"/"video-pacing":"stackable"/' "$scratch/both/video-pacing.json"
   cc -std=c11 -Wall -Wextra -Werror -Iclient/include examples/plugin-only/pacing.c "$manager" \
     -Wl,-rpath,"$(dirname "$manager")" -o "$scratch/presenter"
   "$scratch/presenter" "$scratch/data" "$scratch/base" "$scratch/both"

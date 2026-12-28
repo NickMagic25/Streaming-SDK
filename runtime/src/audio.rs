@@ -1,8 +1,8 @@
 //! Stereo Opus worker and bounded handoff from the native audio callbacks.
-use crate::control::Result;
+use crate::{control::Result, local_audio::Decoder};
 use std::{
     env,
-    ffi::{c_int, c_void},
+    ffi::c_int,
     fs,
     io::{Read, Write},
     mem::size_of_val,
@@ -15,7 +15,7 @@ use std::{
     },
     path::PathBuf,
     process::{Child, Command, Stdio},
-    ptr::{self, NonNull},
+    ptr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -28,7 +28,6 @@ use std::{
 const RATE: c_int = 48_000;
 const CHANNELS: c_int = 2;
 const MAX_PACKET: usize = 1275;
-const MAX_FRAME: usize = 960;
 const PACKETS: usize = 8;
 const MAX_SINK_BYTES: u64 = 48_000 * 2 * 2 * 60 / 1000;
 const PREFILL_BYTES: u64 = 48_000 * 2 * 2 * 20 / 1000;
@@ -38,19 +37,6 @@ const SINK_START_TIMEOUT: Duration = Duration::from_secs(2);
 const HEARTBEAT: u16 = u16::MAX;
 const STOP: u16 = u16::MAX - 1;
 const ACK: [u8; 1] = [1];
-
-unsafe extern "C" {
-    fn opus_decoder_create(rate: c_int, channels: c_int, error: *mut c_int) -> *mut c_void;
-    fn opus_decoder_destroy(decoder: *mut c_void);
-    fn opus_decode(
-        decoder: *mut c_void,
-        data: *const u8,
-        len: c_int,
-        pcm: *mut i16,
-        frame_size: c_int,
-        decode_fec: c_int,
-    ) -> c_int;
-}
 
 struct Packet {
     bytes: [u8; MAX_PACKET],
@@ -217,50 +203,6 @@ pub struct Totals {
     invalid: u64,
 }
 
-struct Decoder(NonNull<c_void>);
-
-impl Decoder {
-    fn new() -> Result<Self> {
-        let mut error = 0;
-        // SAFETY: rate/channels are supported Opus values and error is writable.
-        NonNull::new(unsafe { opus_decoder_create(RATE, CHANNELS, &mut error) })
-            .map(Self)
-            .ok_or_else(|| format!("cannot open stereo Opus decoder ({error})").into())
-    }
-
-    fn decode(
-        &mut self,
-        packet: &Packet,
-        frame_size: usize,
-        pcm: &mut [i16; MAX_FRAME * 2],
-    ) -> c_int {
-        let input = if packet.len == 0 {
-            ptr::null()
-        } else {
-            packet.bytes.as_ptr()
-        };
-        // SAFETY: input has packet.len bytes when non-null. The fixed PCM array
-        // holds the largest admitted frame size times two channels.
-        unsafe {
-            opus_decode(
-                self.0.as_ptr(),
-                input,
-                packet.len as c_int,
-                pcm.as_mut_ptr(),
-                frame_size as c_int,
-                0,
-            )
-        }
-    }
-}
-
-impl Drop for Decoder {
-    fn drop(&mut self) {
-        // SAFETY: the decoder is owned and used solely by this audio thread.
-        unsafe { opus_decoder_destroy(self.0.as_ptr()) };
-    }
-}
-
 struct PulseSocket {
     path: PathBuf,
     identity: (u64, u64),
@@ -418,6 +360,7 @@ fn play(state: &State, receiver: Receiver<Packet>) -> Result<Totals> {
         }
     };
     println!("[audio] negotiated stereo Opus, 48000 Hz, {frame_size} samples per channel");
+    let mut decoder = Decoder::stereo(frame_size.into())?;
     let (mut socket, endpoint) = UnixStream::pair()?;
     socket.set_read_timeout(Some(SINK_START_TIMEOUT))?;
     socket.set_write_timeout(Some(IPC_TIMEOUT))?;
@@ -437,8 +380,12 @@ fn play(state: &State, receiver: Receiver<Packet>) -> Result<Totals> {
         }
         match receiver.recv_timeout(POLL) {
             Ok(packet) => {
-                socket.write_all(&(packet.len as u16).to_le_bytes())?;
-                socket.write_all(&packet.bytes[..packet.len])?;
+                let data = decoder.packet(&packet.bytes[..packet.len])?;
+                // The high bit marks packet loss concealment. PCM replies
+                // are bounded to 960 stereo samples plus the frame count.
+                let header = data.len() as u16 | if packet.len == 0 { 0x8000 } else { 0 };
+                socket.write_all(&header.to_le_bytes())?;
+                socket.write_all(&data)?;
             }
             Err(RecvTimeoutError::Timeout) => socket.write_all(&HEARTBEAT.to_le_bytes())?,
             Err(RecvTimeoutError::Disconnected) => break,
@@ -487,6 +434,7 @@ pub fn sink_process() -> Result<()> {
         return Err("unsupported audio subprocess frame length".into());
     }
 
+    let mut packet = vec![0; 4 + frame_size * 4];
     let mut device = crate::local_audio::output(
         crate::local_audio::Format {
             channels: CHANNELS as u32,
@@ -495,10 +443,9 @@ pub fn sink_process() -> Result<()> {
         },
         || Ok(Box::new(Device::open()?)),
     )?;
-    let mut decoder = Decoder::new()?;
     socket.write_all(&ACK)?;
     let mut totals = Totals::default();
-    let mut pcm = [0; MAX_FRAME * 2];
+    let mut pcm = Vec::new();
     while socket.read_exact(&mut header).is_ok() {
         let length = u16::from_le_bytes(header);
         if length == STOP {
@@ -517,20 +464,16 @@ pub fn sink_process() -> Result<()> {
         device.check()?;
         let mut report = None;
         if length != HEARTBEAT {
-            let len = usize::from(length);
-            if len > MAX_PACKET {
-                return Err("oversized audio subprocess packet".into());
-            }
-            let mut packet = Packet {
-                bytes: [0; MAX_PACKET],
-                len,
-            };
-            socket.read_exact(&mut packet.bytes[..len])?;
-            let frames = decoder.decode(&packet, frame_size, &mut pcm);
+            let len = usize::from(length & 0x7fff);
+            let bytes = packet
+                .get_mut(..len)
+                .ok_or("oversized audio subprocess packet")?;
+            socket.read_exact(bytes)?;
+            let frames = crate::local_audio::unpack_pcm(bytes, frame_size, 2, &mut pcm)?;
             if frames != frame_size as c_int {
                 totals.invalid += 1;
             } else {
-                if packet.len == 0 {
+                if length & 0x8000 != 0 {
                     totals.concealed += 1;
                 } else {
                     totals.decoded += 1;
@@ -625,13 +568,12 @@ mod tests {
     #[test]
     fn isolated_opus_decoder_conceals_native_missing_packet() {
         let mut encoder = crate::audio_fixture::ToneEncoder::new().unwrap();
-        let mut decoder = Decoder::new().unwrap();
+        let mut decoder = Decoder::stereo(240).unwrap();
         let mut input = [0; MAX_PACKET];
         let len = encoder.encode(&[0; 480], &mut input).unwrap();
-        let mut output = [0; MAX_FRAME * 2];
-        let packet = Packet::new(&input[..len]);
-        assert_eq!(decoder.decode(&packet, 240, &mut output), 240);
-        assert_eq!(decoder.decode(&Packet::new(&[]), 240, &mut output), 240);
-        assert_eq!(decoder.decode(&packet, 240, &mut output), 240);
+        let mut output = Vec::new();
+        assert_eq!(decoder.decode(&input[..len], &mut output).unwrap(), 240);
+        assert_eq!(decoder.decode(&[], &mut output).unwrap(), 240);
+        assert_eq!(decoder.decode(&input[..len], &mut output).unwrap(), 240);
     }
 }

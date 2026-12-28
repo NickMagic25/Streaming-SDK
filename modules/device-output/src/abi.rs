@@ -1,7 +1,10 @@
 //! C ABI for the per-contact converters. The host retains the approved
 //! monitor, frame ordering, slot lifetime, device handles and final writes.
 #![allow(unsafe_code)]
-use super::{Contact, POINTER, Phase, Tool};
+#[cfg(feature = "host")]
+use super::POINTER;
+use super::{Contact, Phase, Tool};
+#[cfg(feature = "host")]
 use std::io;
 
 pub const MOUSE: u8 = 0;
@@ -101,16 +104,21 @@ impl Request {
     }
 }
 
+#[cfg(feature = "host")]
 use super::platform::{Response, convert, valid};
+#[cfg(feature = "host")]
 pub type Convert = unsafe extern "C" fn(*const Request, *mut Response) -> i32;
 
+#[cfg(feature = "host")]
 struct Loaded {
     convert: Convert,
     _library: libloading::Library,
 }
 
+#[cfg(feature = "host")]
 #[derive(Default)]
 pub struct Pointer(Option<Loaded>);
+#[cfg(feature = "host")]
 impl Pointer {
     /// Capture one signed implementation for the pointer helper's lifetime.
     pub fn selected() -> streaming_updates::Result<Self> {

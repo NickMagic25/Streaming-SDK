@@ -1,8 +1,19 @@
 //! The player contributes its built-ins and translates its media types to the
 //! standalone plugin manager. All discovery and settings use this same manager.
+pub(crate) mod authority;
+#[path = "../launch-providers.rs"]
+mod distribution;
+pub(crate) mod launch;
 #[allow(unsafe_code)]
 pub(crate) mod native;
+pub(crate) mod recommendations;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) mod sandbox;
+#[allow(unsafe_code)]
+pub(crate) mod sdk_worker;
 pub(crate) use crate::application::manager;
+use distribution::LAUNCH_PROVIDERS;
 pub(crate) use streaming_plugins::{
     ActivePlugin, Descriptor, Filter, LumaLut, Selected, Selection, client_protocol, manifest,
     packaged, stream_supports_face_maps,
@@ -32,19 +43,24 @@ macro_rules! builtin {
 pub(crate) use builtin;
 
 pub(crate) fn compiled() -> impl Iterator<Item = Descriptor> {
-    crate::video::CORE_MODULES.iter().copied().chain([
-        crate::desktop::Capture::MODULE,
-        crate::local_audio::Worker::MODULE,
-        crate::session::TRANSPORT_MODULE,
-        crate::session::HOST_MODULE,
-        crate::session::SESSION_MODULE,
-        #[cfg(legacy_stereo)]
-        crate::audio::Worker::MODULE,
-        #[cfg(windows)]
-        crate::input::XINPUT_MODULE,
-        #[cfg(sdl_controllers)]
-        crate::input::SDL_MODULE,
-    ])
+    let launch = LAUNCH_PROVIDERS.iter().map(launch::descriptor);
+    crate::video::CORE_MODULES
+        .iter()
+        .copied()
+        .chain(launch)
+        .chain([
+            crate::desktop::Capture::MODULE,
+            crate::local_audio::Worker::MODULE,
+            crate::session::TRANSPORT_MODULE,
+            crate::session::HOST_MODULE,
+            crate::session::SESSION_MODULE,
+            #[cfg(legacy_stereo)]
+            crate::audio::Worker::MODULE,
+            #[cfg(windows)]
+            crate::input::XINPUT_MODULE,
+            #[cfg(sdl_controllers)]
+            crate::input::SDL_MODULE,
+        ])
 }
 
 #[test]

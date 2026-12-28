@@ -1,4 +1,6 @@
 #pragma once
+#include "pluginsandbox.h"
+#include <algorithm>
 #include "endpoint.h"
 #include "launcherplugins.h"
 #include "library.h"
@@ -30,6 +32,10 @@ class ClientBridge : public QObject {
   QByteArray output, stderrTail;
   LibrarySnapshot library;
   QString endpointOfLibrary, launching;
+  QString serviceEndpoint, serviceIdentity, serviceTile;
+  QByteArray serviceGrant;
+
+  std::unique_ptr<QLockFile> viewing;
   bool connected = false, exitRequested = false;
   bool restoring = false, cancelled = false;
   struct PluginReport {
@@ -137,6 +143,17 @@ class ClientBridge : public QObject {
       auto line = QString::fromUtf8(stderrTail.left(end)).trimmed();
       stderrTail.remove(0, end + 1);
       if (task == "pair") {
+        if (line.startsWith("ui-pair-qr ")) {
+          const QString modules = line.mid(11);
+          for (int side = 21; side <= 65; side += 4) {
+            if (modules.size() == side * side &&
+                !modules.contains(QRegularExpression("[^01]"))) {
+              emit pairingQr(modules, side);
+              break;
+            }
+          }
+          continue; // Never forward QR material to diagnostics or status text.
+        }
         static const QRegularExpression prompt(
             "^Enter PIN ([0-9]{4}) on the verified host now");
         const auto match = prompt.match(line);
@@ -159,6 +176,18 @@ class ClientBridge : public QObject {
   }
 
 public:
+  ~ClientBridge() override {
+    // A pending library refresh or viewer may finish while QProcess tears
+    // down. Its callbacks refer to buffers destroyed before those members.
+    for (auto *process : {&child, &exporter, &poller}) {
+      process->disconnect(this);
+      if (process->state() != QProcess::NotRunning) {
+        process->kill();
+        process->waitForFinished(500);
+      }
+    }
+  }
+
   explicit ClientBridge(QString program, QString diagnostics = {})
       : executable(std::move(program)), exportDirectory(std::move(diagnostics)),
         pluginManager(executable),
@@ -207,6 +236,7 @@ public:
             [this] { readError(); });
     connect(&child, &QProcess::errorOccurred, this, [this](auto e) {
       if (e == QProcess::FailedToStart) {
+        viewing.reset();
         if (logsVideo()) emit videoFinished("failed to start: " + child.errorString().toUtf8());
         emit message(child.errorString());
         emit done(false);
@@ -232,16 +262,22 @@ public:
             ok = provider && output.trimmed().startsWith('{')
                      ? LibrarySnapshot::fromProvider(output, next)
                      : LibrarySnapshot::parse(output, next);
-            const auto expected = refresh ? library.identity
+            const auto expected = !serviceEndpoint.isEmpty() ? serviceIdentity : refresh ? library.identity
                 : restoring ? restoreIdentity()
                             : QString();
-            if (ok && (refresh || restoring) && next.identity != expected) {
+            if (ok && (refresh || restoring || !serviceEndpoint.isEmpty()) && next.identity != expected) {
               ok = false;
               emit message(tr("The selected identity is no longer available "
                               "at this address."));
             } else if (ok) {
+              if (!serviceEndpoint.isEmpty()) {
+                next.games.removeIf([&](const QVariant &item) {
+                  return item.toMap().value("appid").toString() == serviceTile;
+                });
+                next.info["sleep"] = false;
+              }
               library = std::move(next);
-              const auto selected = libraryLoaded(endpointOfLibrary);
+              const auto selected = !serviceEndpoint.isEmpty() ? QString{} : libraryLoaded(endpointOfLibrary);
               emit snapshot(library.name, library.games, selected);
             } else
               emit message(tr("Invalid authenticated library response."));
@@ -250,9 +286,20 @@ public:
           if (cancelled && task == "pair")
             emit message(
                 tr("Stopped waiting for pairing. Do not enter the old PIN."));
+          viewing.reset();
           if (task == "stream") setActivePlugins({});
           emit done(ok);
         });
+  }
+  // Set once by the trusted launcher before loading a UI provider.
+  bool configureService(const QVariantMap &request, const QByteArray &grant) {
+    if (!acceptsLaunchRows || provider || !serviceEndpoint.isEmpty()) return false;
+    if (grant.isEmpty()) return false;
+    serviceGrant = grant;
+    serviceEndpoint = request.value("serviceEndpoint").toString();
+    serviceIdentity = request.value("serviceIdentity").toString();
+    serviceTile = request.value("serviceTile").toString();
+    return !serviceEndpoint.isEmpty() && !serviceIdentity.isEmpty() && !serviceTile.isEmpty();
   }
   Q_INVOKABLE bool viewerConnected() const { return connected; }
   QStringList activePluginIds() const { return activePlugins.ids; }
@@ -262,7 +309,7 @@ public:
   CalibrationBridge *calibration() { return &calibrationWorker; }
   Q_INVOKABLE bool exitingViewer() const { return exitRequested; }
   Q_INVOKABLE bool checkAddress(QString ep) {
-    if (!validEndpoint(ep) || !checking.isEmpty() ||
+    if (!serviceEndpoint.isEmpty() || !validEndpoint(ep) || !checking.isEmpty() ||
         child.state() != QProcess::NotRunning)
       return false;
     checking = ep;
@@ -320,6 +367,14 @@ protected:
 public:
   const LibrarySnapshot &librarySnapshot() const { return library; }
   Q_INVOKABLE bool idleLibrary() const { return library.idle; }
+  QString serviceAddress() const { return serviceEndpoint; }
+  LaunchContext launchContext() const { return {!serviceEndpoint.isEmpty()}; }
+  Q_INVOKABLE QVariantMap launchOptions() const {
+    return library.launch.options(launchContext(), library);
+  }
+  Q_INVOKABLE bool setLaunchPreference(bool value) {
+    return library.launch.setPreference(launchContext(), library, value);
+  }
   Q_INVOKABLE QString libraryIdentity() const { return library.identity; }
   Q_INVOKABLE void disconnectLocal() {
     if (task == "stream" && child.state() != QProcess::NotRunning)
@@ -343,7 +398,7 @@ public:
     }
   }
   Q_INVOKABLE bool peerOperation(QString endpoint, QVariantMap call) {
-    if (endpoint != endpointOfLibrary || library.identity.isEmpty() ||
+    if (!serviceEndpoint.isEmpty() || endpoint != endpointOfLibrary || library.identity.isEmpty() ||
         calibrationWorker.busy() || child.state() != QProcess::NotRunning)
       return false;
     const auto data = QJsonDocument::fromVariant(call).toJson(QJsonDocument::Compact);
@@ -352,6 +407,9 @@ public:
     stderrTail.clear();
     cancelled = false;
     task = "ui-operation-v1";
+#ifdef Q_OS_LINUX
+    configurePluginWorker(child, false);
+#endif
     child.start(executable, {task, endpoint, library.identity});
     child.write(data);
     child.closeWriteChannel();
@@ -364,6 +422,24 @@ public:
                                  QVariantMap invocation) {
     if (cmd != "stream" && !invocation.isEmpty()) return false;
     // The demo is local-only: no host, pairing, library, or endpoint setting.
+    if (!serviceEndpoint.isEmpty()) {
+      if (endpoint != serviceEndpoint || !invocation.isEmpty()) return false;
+      if (cmd == "stream") {
+        // Bind every scene to the outer library and forbid recursion.
+        // The linked adapter checks the selected action below.
+        if (library.identity != serviceIdentity || args.isEmpty() ||
+            args.first() == serviceTile || args.contains("--launch") ||
+            args.contains("--resume"))
+          return false;
+        if (std::none_of(library.games.cbegin(), library.games.cend(),
+                         [&](const QVariant &game) {
+                           return game.toMap().value("appid").toString() == args.first();
+                         }))
+          return false;
+      } else if ((cmd != "ui-library-v3" && cmd != "refresh-library") || !args.isEmpty()) {
+        return false;
+      }
+    }
     if (cmd == "demo-video") {
       if (!endpoint.isEmpty() || calibrationWorker.busy() || child.state() != QProcess::NotRunning)
         return false;
@@ -371,6 +447,9 @@ public:
       emit videoStarting();
       output.clear();
       stderrTail.clear();
+#ifdef Q_OS_LINUX
+      configurePluginWorker(child, false);
+#endif
       child.start(executable, QStringList{cmd} + args);
       return true;
     }
@@ -398,10 +477,14 @@ public:
       args.append(library.identity);
     }
     if (cmd == "ui-quit-session-v1") {
-      if (endpoint != endpointOfLibrary || library.identity.isEmpty() ||
-          args.size() != 1 ||
-          args.first() != library.info.value("game").toString())
+      if (endpoint != endpointOfLibrary || library.identity.isEmpty())
         return false;
+      if (args.size() == 1) {
+        if (args.first() != library.info.value("game").toString())
+          return false;
+      } else if (!library.launch.acceptsQuit(launchContext(), args)) {
+        return false;
+      }
       args.append(library.identity);
     }
     if (cmd == "stream") {
@@ -411,7 +494,10 @@ public:
       if (invocation.contains("run")) return false;
       for (const auto &arg : args)
         if (arg.startsWith("--invocation=")) return false;
-      if (!library.runStamp.isEmpty() && args.first() == library.info.value("game").toString())
+      bool useRun = true;
+      std::unique_ptr<QLockFile> marker;
+      if (!library.launch.prepare(launchContext(), library.identity, args, useRun, marker)) return false;
+      if (useRun && !library.runStamp.isEmpty() && args.first() == library.info.value("game").toString())
         invocation["run"] = library.runStamp;
       if (!invocation.isEmpty()) {
         auto data = QJsonDocument::fromVariant(invocation).toJson(QJsonDocument::Compact).toHex();
@@ -419,6 +505,7 @@ public:
         args.append("--invocation=" + QString::fromLatin1(data));
       }
       emit videoStarting();
+      viewing = std::move(marker);
       launching = args.first();
       connected = false;
       exitRequested = false;
@@ -432,9 +519,23 @@ public:
     output.clear();
     stderrTail.clear();
     task = cmd;
-    emit endpointUsed(endpoint);
+    if (serviceEndpoint.isEmpty()) emit endpointUsed(endpoint);
     const auto command = cmd == "pair" ? QStringLiteral("ui-pair-v1")
         : cmd == "refresh-library" ? QStringLiteral("ui-library-v3") : cmd;
+#ifdef Q_OS_LINUX
+    configurePluginWorker(child, command == "stream");
+#endif
+    if (command == "ui-library-v3" || !serviceEndpoint.isEmpty()) {
+      auto env = child.processEnvironment();
+      if (env.isEmpty()) env = QProcessEnvironment::systemEnvironment();
+      if (!serviceEndpoint.isEmpty())
+        env.insert("AMATERASU_LAUNCH_V1", QString::fromLatin1(serviceGrant));
+      if (acceptsLaunchRows)
+        env.insert("TSUKI_LIBRARY_FEATURES", "1");
+      else
+        env.remove("TSUKI_LIBRARY_FEATURES");
+      child.setProcessEnvironment(env);
+    }
     child.start(executable, QStringList{command, endpoint} + args);
     return true;
   }
@@ -451,6 +552,7 @@ signals:
   void activePluginRevisionsChanged();
   void availability(QString ep, QString state, QString identity);
   void exported(bool ok, QString result);
+  void pairingQr(QString modules, int side);
   void pairingPin(QString pin);
   void snapshot(QString name, QVariantList games, QString selected);
   void launchWarning(QString code);

@@ -1,0 +1,25 @@
+[package]
+name = "tsuki-core-worker"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "tsuki-core-worker"
+path = "main.rs"
+required-features = ["worker-image"]
+
+[features]
+worker-image = []
+multiseat = ["dep:moonlight-multiseat"]
+
+[dependencies]
+opusic-sys = "=0.7.5"
+moonlight-multiseat = { path = "../../multiseat", optional = true }
+
+[build-dependencies]
+cc = "1.13.0"
+pkg-config = "0.3.34"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Memory"] }

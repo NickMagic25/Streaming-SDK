@@ -30,7 +30,7 @@ client/include/plugin_manager.h	m7_plugins_open_for	both	M7PluginSession *(M7Plu
 client/include/plugin_manager.h	m7_plugins_poll_local_feedback	both	int32_t (M7PluginSession *, uint32_t, uint64_t, M7LocalFeedbackV1 *)	direct	native.media.feedback	Poll one enabled desktop or audio provider at the supplied timestamp.
 client/include/plugin_manager.h	m7_plugins_register_media	both	int32_t (M7PluginManager *, const char *, M7MediaEntryV1)	resource	native.register.media	Supply a linked binding and a typed native getter resource.
 client/include/plugin_manager.h	m7_plugins_register_media_with_feedback	both	int32_t (M7PluginManager *, const char *, M7MediaEntryV1, M7PollLocalFeedbackV1)	resource	native.register.media,native.media.feedback	Include the registered feedback callback in the media binding.
-client/include/plugin_manager.h	m7_plugins_request	both	char *(M7PluginManager *, uint32_t, const char *const *)	direct	managers.request	Supply an array of one to four command strings.
+client/include/plugin_manager.h	m7_plugins_request	both	char *(M7PluginManager *, uint32_t, const char *const *)	direct	managers.request	Supply an array of one to five command strings.
 client/include/plugin_manager.h	m7_plugins_reset	both	void (M7PluginSession *)	direct	native.media.reset	Reset enabled instances and current frame metadata.
 client/include/plugin_manager.h	m7_plugins_selected	both	int32_t (M7PluginManager *, const char *)	direct	native.selected,managers.selected	Count selected media or pacing providers without loading native code.
 client/include/plugin_pacing.h	m7_plugins_pacing_free	both	void (M7PluginPacing *)	lifecycle	native.pacing.unload	Close the active policy and release the stack after graph work finishes.

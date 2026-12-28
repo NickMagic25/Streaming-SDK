@@ -3,12 +3,18 @@
 //! a future client must not hide the usable plugins next to it in a catalog.
 //! Unknown schema-1 fields are inert annotations. A new required semantic
 //! must use a new schema, operation contract, setting binding, or version floor.
-use super::{LUT_CONTRACT, PAD_CONTRACT, protocol::Problem};
+use super::{
+    LUT_CONTRACT, PAD_CONTRACT,
+    dependencies::{self, Links, Required},
+    protocol::Problem,
+};
 use crate::Result;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Catalog {
@@ -35,36 +41,24 @@ pub struct Manifest {
     pub sha256: String,
     #[serde(default)]
     pub platforms: Vec<String>,
-    #[serde(default)]
-    pub dependencies: Vec<String>,
-    #[serde(default)]
+    #[serde(flatten)]
+    pub links: Links,
+    // Existing signed schema-1 packages can also exclude specific managed IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
+    #[serde(default, rename = "supports", skip_serializing_if = "Option::is_none")]
+    retired_support: Option<Value>,
     #[serde(default)]
     pub min_version: String,
     #[serde(default)]
     pub settings: Vec<Setting>,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
-pub struct Setting {
-    pub key: String,
-    pub label: String,
-    #[serde(default)]
-    pub help: String,
-    pub kind: String,
-    pub default: Value,
-    pub min: Option<i64>,
-    pub max: Option<i64>,
-    #[serde(default)]
-    pub choices: Vec<String>,
-}
+pub use moonlight_launch_sdk::{Config, Setting};
 
 fn default_icon() -> String {
     "extension".into()
 }
-
-/// Store only the user's overrides. A newly installed package needs none.
-pub type Config = BTreeMap<String, Value>;
 
 /// Plain, bounded metadata for presentation. Render as plain text; in
 /// particular, an icon is a symbolic key for a host asset, never a URL.
@@ -121,6 +115,19 @@ fn strings(values: &[String], max: usize, valid: impl Fn(&str) -> bool) -> bool 
 }
 
 impl Catalog {
+    // Catalog validation admits at most one release per (plugin, track).
+    // Compare signed SemVer versions regardless of their order in the catalog.
+    pub(super) fn candidate(&self, id: &str, previews: bool) -> Option<&Manifest> {
+        self.plugins
+            .iter()
+            .filter(|m| m.id == id && (previews || !m.is_preview()))
+            .max_by(|a, b| {
+                Version::parse(&a.version)
+                    .unwrap()
+                    .cmp_precedence(&Version::parse(&b.version).unwrap())
+            })
+    }
+
     pub fn validate(&self) -> Result<()> {
         let mut ids = BTreeSet::new();
         if self.schema != 1
@@ -132,7 +139,9 @@ impl Catalog {
         }
         for plugin in &self.plugins {
             plugin.validate()?;
-            if !ids.insert(&plugin.id) {
+            if plugin.contract == "sandbox/video-filter/1"
+                || !ids.insert((&plugin.id, plugin.is_preview()))
+            {
                 return Err(Problem::BadCatalog.into());
             }
         }
@@ -140,20 +149,18 @@ impl Catalog {
     }
 }
 
-impl Setting {
-    pub(super) fn well_formed(&self) -> bool {
-        symbol(&self.key, 64)
-            && symbol(&self.kind, 32)
-            && text(&self.label, 128, false)
-            && (self.help.is_empty() || text(&self.help, 1024, true))
-            && self.min.zip(self.max).is_none_or(|(lo, hi)| lo <= hi)
-            && strings(&self.choices, 32, |s| text(s, 128, false))
-            && serde_json::to_vec(&self.default).is_ok_and(|v| v.len() <= 4096)
-            && (self.kind != "integer"
-                || self.default.as_i64().is_some_and(|n| {
-                    self.min.is_none_or(|lo| n >= lo) && self.max.is_none_or(|hi| n <= hi)
-                }))
-    }
+pub(super) fn valid_setting(field: &Setting) -> bool {
+    symbol(&field.key, 64)
+        && symbol(&field.kind, 32)
+        && text(&field.label, 128, false)
+        && (field.help.is_empty() || text(&field.help, 1024, true))
+        && field.min.zip(field.max).is_none_or(|(lo, hi)| lo <= hi)
+        && strings(&field.choices, 32, |s| text(s, 128, false))
+        && serde_json::to_vec(&field.default).is_ok_and(|v| v.len() <= 4096)
+        && (field.kind != "integer"
+            || field.default.as_i64().is_some_and(|n| {
+                field.min.is_none_or(|lo| n >= lo) && field.max.is_none_or(|hi| n <= hi)
+            }))
 }
 
 /// Exclusivity comes from the stream's actual operation slots, not category
@@ -163,13 +170,14 @@ enum Slot {
     PostProcess,
     FaceMap,
 }
-
 pub(super) fn supports_face_maps(os: &str) -> bool {
     matches!(os, "android" | "linux" | "macos" | "windows")
 }
 
 fn slot(contract: &str) -> Option<Slot> {
     match contract {
+        #[cfg(target_os = "linux")]
+        super::local::CONTRACT => Some(Slot::PostProcess),
         LUT_CONTRACT => Some(Slot::PostProcess),
         PAD_CONTRACT => Some(Slot::FaceMap),
         _ => None,
@@ -191,6 +199,17 @@ impl Issue {
 }
 
 impl Manifest {
+    pub(super) fn identifies(&self, key: &str) -> bool {
+        self.id == key || self.links.identifies(key)
+    }
+    pub(super) fn satisfies(&self, key: &str, range: &str) -> bool {
+        self.id == key
+            || self.links.identifies(key) && dependencies::matches(range, Some(&self.version))
+    }
+    pub(super) fn is_preview(&self) -> bool {
+        Version::parse(&self.version).is_ok_and(|v| !v.pre.is_empty())
+    }
+
     /// Syntactic validity of signed metadata, independent of this host. No
     /// dependency lookup here: a dependency may live in another repository.
     pub fn validate(&self) -> Result<()> {
@@ -211,15 +230,17 @@ impl Manifest {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || !strings(&self.platforms, 16, |s| symbol(s, 32))
             || !(self.min_version.is_empty() || valid_version(&self.min_version))
-            || !strings(&self.dependencies, 64, |id| id != self.id && valid_id(id))
+            || !self.links.valid(&self.id, true)
+            || matches!(&self.links.dependencies,Required::Legacy(ids) if !strings(ids,64,valid_id))
+            || self.retired_support.is_some()
             || !strings(&self.conflicts, 64, |id| {
-                id != self.id && valid_id(id) && !self.dependencies.iter().any(|d| d == id)
+                id != self.id && valid_id(id) && !self.links.required().any(|(k, _)| k == id)
             })
             || self.settings.len() > 32
             || !self
                 .settings
                 .iter()
-                .all(|s| s.well_formed() && keys.insert(&s.key))
+                .all(|s| valid_setting(s) && keys.insert(&s.key))
         {
             return Err(Problem::BadCatalog.into());
         }
@@ -229,6 +250,10 @@ impl Manifest {
     /// This is the binding allowlist, **not** a generic JSON form language.
     /// A signed declaration doesn't give an arbitrary field runtime meaning.
     fn setting_issue(&self) -> Option<Issue> {
+        #[cfg(target_os = "linux")]
+        if self.contract == super::local::CONTRACT && super::settings::supported(&self.settings) {
+            return None;
+        }
         self.settings
             .iter()
             .find(|s| {
@@ -325,17 +350,32 @@ pub fn effective_config(m: &Manifest, cfg: &Config) -> Config {
 /// `enabled` excludes the candidate. Call for each member when validating
 /// the final set, including on update and stream startup after re-reading it.
 pub fn relationship_detail(candidate: &Manifest, enabled: &[&Manifest]) -> Option<Issue> {
-    for dependency in &candidate.dependencies {
-        if !enabled.iter().any(|other| other.id == *dependency) {
+    for (dependency, range) in candidate.links.required() {
+        let mut found = enabled.iter().filter(|m| m.identifies(dependency));
+        let Some(other) = found.next() else {
             return Some(Issue::new(
                 "dependency",
-                format!("Enable {dependency} first; {} requires it.", candidate.name),
+                format!("Enable {dependency} first. {} requires it.", candidate.name),
+            ));
+        };
+        if found.next().is_some() || !other.satisfies(dependency, range) {
+            return Some(Issue::new(
+                "dependency",
+                format!(
+                    "{} needs exactly one compatible release of {dependency} {range}.",
+                    candidate.name
+                ),
             ));
         }
     }
     let own_slot = slot(&candidate.contract);
     for other in enabled {
         if candidate.id == other.id
+            || candidate
+                .links
+                .source
+                .as_ref()
+                .is_some_and(|s| other.links.identifies(s))
             || candidate.conflicts.contains(&other.id)
             || other.conflicts.contains(&candidate.id)
         {
@@ -364,19 +404,23 @@ pub fn relationship_detail(candidate: &Manifest, enabled: &[&Manifest]) -> Optio
     }
     // Updating an enabled dependency can introduce a cycle even if the set
     // was enabled one-at-a-time in valid order. Don't create an unremovable pair.
-    let mut work = candidate.dependencies.iter().collect::<Vec<_>>();
+    let mut work = candidate
+        .links
+        .required()
+        .map(|(s, _)| s)
+        .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
     while let Some(id) = work.pop() {
-        if id == &candidate.id {
+        if candidate.identifies(id) {
             return Some(Issue::new(
                 "dependency",
                 "These plugins would form a dependency cycle.",
             ));
         }
         if seen.insert(id)
-            && let Some(m) = enabled.iter().find(|m| &m.id == id)
+            && let Some(m) = enabled.iter().find(|m| m.identifies(id))
         {
-            work.extend(&m.dependencies);
+            work.extend(m.links.required().map(|(s, _)| s));
         }
     }
     None
@@ -390,7 +434,7 @@ mod tests {
     fn lut(id: &str) -> Manifest {
         serde_json::from_value(json!({
             "id":id, "name":"Shadow Lift", "description":"Lift dim midtones.",
-            "publisher":"Moonlight 7", "version":"1.2.0-rc.1", "icon":"brightness_5",
+            "publisher":"Tsuki", "version":"1.2.0-rc.1", "icon":"brightness_5",
             "category":"Video", "contract":LUT_CONTRACT, "sha256":"ab".repeat(32)
         }))
         .unwrap()
@@ -416,7 +460,7 @@ mod tests {
     fn ids_are_portable_and_cannot_claim_providers_or_windows_devices() {
         for id in [
             "a",
-            "moonlight7.shadow-lift",
+            "tsuki.shadow-lift",
             "computer.pad",
             "lpt10",
             "corelike",
@@ -531,8 +575,14 @@ mod tests {
         c.schema = 2;
         assert!(c.validate().is_err());
         let mut contradictory = m;
-        contradictory.dependencies.push("example.pad".into());
-        contradictory.conflicts = contradictory.dependencies.clone();
+        contradictory.links.dependencies = Required::Github(BTreeMap::from([(
+            "https://github.com/example/pad".into(),
+            "^1".into(),
+        )]));
+        contradictory
+            .links
+            .optional_dependencies
+            .insert("https://github.com/Example/pad".into(), "^1".into());
         assert!(contradictory.validate().is_err());
     }
 
@@ -668,20 +718,37 @@ mod tests {
     }
 
     #[test]
-    fn dependencies_need_enabled_ids_and_conflicts_work_in_both_directions() {
+    fn catalogs_cannot_install_sandbox_filters() {
+        let mut item = lut("local.filter");
+        item.contract = "sandbox/video-filter/1".into();
+        assert!(item.validate().is_ok());
+        assert!(catalog(vec![item]).validate().is_err());
+    }
+
+    #[test]
+    fn github_dependencies_need_an_enabled_compatible_release() {
         let mut lift = lut("example.lift");
         let mut pad = lut("example.pad");
         pad.contract = PAD_CONTRACT.into();
-        lift.dependencies = vec![pad.id.clone()];
+        let source = "https://github.com/Example/Pad".to_string();
+        pad.links.source = Some(source.clone());
+        pad.version = "1.2.3".into();
+        lift.links.dependencies = Required::Github(BTreeMap::from([(source.clone(), "^1".into())]));
+        pad.version = "2.0.0".into();
+        assert_eq!(
+            relationship_detail(&lift, &[&pad]).unwrap().code,
+            "dependency"
+        );
+        pad.version = "1.2.3".into();
         assert_eq!(relationship_detail(&lift, &[]).unwrap().code, "dependency");
         assert!(relationship_detail(&lift, &[&pad]).is_none());
-        pad.dependencies.push(lift.id.clone());
+        pad.links.dependencies = Required::Legacy(vec![lift.id.clone()]);
         assert_eq!(
             relationship_detail(&lift, &[&pad]).unwrap().code,
             "dependency"
         ); // cyclic update
-        lift.dependencies.clear();
-        pad.dependencies.clear();
+        lift.links.dependencies = Default::default();
+        pad.links.dependencies = Default::default();
         pad.conflicts.push(lift.id.clone());
         assert_eq!(
             relationship_detail(&lift, &[&pad]).unwrap().code,
@@ -692,6 +759,8 @@ mod tests {
             "conflict"
         );
         pad.conflicts.clear();
+        lift.links.optional_dependencies.insert(source, "^2".into());
+        assert!(relationship_detail(&lift, &[]).is_none());
         assert!(relationship_detail(&lift, &[&pad]).is_none()); // category is not a slot
         pad.category = "Tools".into();
         pad.contract = LUT_CONTRACT.into();

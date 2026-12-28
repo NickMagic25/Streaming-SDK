@@ -85,10 +85,12 @@ impl Client {
     /// Resolve discovery through the same provider pair used for streaming.
     /// The built-in provider returns the GameStream mDNS service name.
     pub fn discover(&self) -> Result<Discovery> {
+        let _scope = crate::plugins::authority::enter(&["discover"])?;
         selected()?.discover()
     }
 
     pub fn host_status(&self, address: &str) -> Result<HostStatus> {
+        let _scope = crate::plugins::authority::enter(&["ui-status-v1"])?;
         selected()?.status(address)
     }
 
@@ -97,12 +99,14 @@ impl Client {
     /// Packaged providers own authentication and may not require a PIN.
     /// For GameStream with an independently verified fingerprint use [Self::pair].
     pub fn pair_host(&mut self, address: &str, show_pin: impl Fn(&str)) -> Result<()> {
+        let _scope = crate::plugins::authority::enter(&["ui-pair-v1"])?;
         selected()?.pair_host(address, &show_pin)
     }
 
     /// Read an authenticated snapshot for either GameStream or a packaged
     /// provider. When refreshing a UI, compare identities before replacing it.
     pub fn catalog(&mut self, address: &str) -> Result<Catalog> {
+        let _scope = crate::plugins::authority::enter(&["ui-library-v3"])?;
         selected()?.catalog(address)
     }
 
@@ -131,6 +135,7 @@ impl Client {
     /// and format with your image reader before allocating a decoded surface.
     pub fn cover(&mut self, catalog: &Catalog, id: &str) -> Result<Vec<u8>> {
         catalog.find(id)?;
+        let _scope = crate::plugins::authority::enter(&["ui-cover-v2"])?;
         selected()?.cover(&catalog.address, id, &hex::encode(&catalog.identity))
     }
 
@@ -140,6 +145,7 @@ impl Client {
         if !catalog.find(id)?.running {
             return Err("selected app is not running in this library".into());
         }
+        let _scope = crate::plugins::authority::enter(&["ui-quit-session-v1"])?;
         selected()?.quit(&catalog.address, id, &hex::encode(&catalog.identity))
     }
 }

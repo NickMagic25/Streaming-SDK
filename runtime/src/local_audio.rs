@@ -1,13 +1,16 @@
-//! Local Opus multistream output. A separate worker owns the audio device.
+//! Trusted output broker. The SDK worker owns Opus decoding and packet loss
+//! concealment. Only this disposable sink process opens SDL audio.
 //! The native callback never blocks on IPC or a device, including during teardown.
 use crate::{
     control::Result,
-    plugins::native::{Audio, Factory, Instance, extra::LocalFeedback, hooks::Clock},
+    plugins::{
+        native::{Audio, Factory, Instance, extra::LocalFeedback, hooks::Clock},
+        sdk_worker::Builtin,
+    },
 };
 use std::{
-    ffi::{c_int, c_void},
+    ffi::c_int,
     io::{Read, Write},
-    ptr::{self, NonNull},
     sync::{
         Arc, Mutex,
         mpsc::{self, SyncSender},
@@ -233,7 +236,9 @@ impl Worker {
         if slot.is_some() {
             return Err("local audio already active".into());
         }
-        let (sink, mut input, mut out) = Sink::open(ch as u8)?;
+        let mut decoder = Decoder::new(Self::MODULE.id)?;
+        let (sink, input, mut out) = Sink::open(ch as u8)?;
+        let mut input = std::io::BufWriter::new(input);
         let (tx, rx) = mpsc::sync_channel(8);
         let (ready, ack) = mpsc::sync_channel(1);
         let (done, finished) = mpsc::sync_channel(1);
@@ -255,9 +260,13 @@ impl Worker {
                                     .as_ref()
                                     .is_none_or(|prev| !Arc::ptr_eq(prev, &format))
                                 {
+                                    decoder
+                                        .configure(&format, false)
+                                        .map_err(std::io::Error::other)?;
                                     format.write(&mut input)?;
                                     current = Some(format);
                                 }
+                                let data = decoder.packet(&data).map_err(std::io::Error::other)?;
                                 if data.len() < usize::from(LARGE_PACKET) {
                                     input.write_all(&(data.len() as u16).to_le_bytes())?;
                                 } else {
@@ -265,16 +274,19 @@ impl Worker {
                                     input.write_all(&(data.len() as u32).to_le_bytes())?;
                                 }
                                 input.write_all(&data)?;
+                                input.flush()?;
                                 if byte == [2] {
                                     read_report(&mut out)?;
                                 }
                             }
                             Msg::Mute(on) => {
-                                input.write_all(&if on { MUTE } else { UNMUTE }.to_le_bytes())?
+                                input.write_all(&if on { MUTE } else { UNMUTE }.to_le_bytes())?;
+                                input.flush()?;
                             }
                         }
                     }
                     input.write_all(&DRAIN.to_le_bytes())?;
+                    input.flush()?;
                     let mut submitted = [0; 8];
                     out.read_exact(&mut submitted)?;
                     Ok(u64::from_le_bytes(submitted))
@@ -338,31 +350,6 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.finish();
         // Dropping the owner terminates a sink that did not acknowledge drain.
-    }
-}
-unsafe extern "C" {
-    fn opus_multistream_decoder_create(
-        rate: c_int,
-        ch: c_int,
-        streams: c_int,
-        coupled: c_int,
-        map: *const u8,
-        err: *mut c_int,
-    ) -> *mut c_void;
-    fn opus_multistream_decode(
-        d: *mut c_void,
-        p: *const u8,
-        len: c_int,
-        pcm: *mut i16,
-        frames: c_int,
-        fec: c_int,
-    ) -> c_int;
-    fn opus_multistream_decoder_destroy(d: *mut c_void);
-}
-struct Decoder(NonNull<c_void>);
-impl Drop for Decoder {
-    fn drop(&mut self) {
-        unsafe { opus_multistream_decoder_destroy(self.0.as_ptr()) }
     }
 }
 /// The audio worker owns the output device. Both IPC adapters use this
@@ -550,61 +537,154 @@ pub(crate) fn read_report(input: &mut impl Read) -> std::io::Result<()> {
     Ok(())
 }
 
-impl OpusConfig {
-    fn decoder(&self) -> Result<(Decoder, Vec<i16>)> {
+/// One ordered decoder channel per active sink, including during renegotiation.
+/// A reply can supply PCM only for the broker's current negotiated format.
+pub(crate) struct Decoder {
+    worker: Builtin,
+    channels: usize,
+    samples: usize,
+    limit: usize,
+}
+
+impl Decoder {
+    fn new(owner: &'static str) -> Result<Self> {
+        Ok(Self {
+            worker: Builtin::new(owner)?,
+            channels: 0,
+            samples: 0,
+            limit: 0,
+        })
+    }
+
+    #[cfg(legacy_stereo)]
+    pub(crate) fn stereo(frame_size: usize) -> Result<Self> {
+        let mut decoder = Self::new(crate::audio::Worker::MODULE.id)?;
+        decoder.configure(
+            &OpusConfig {
+                format: Format {
+                    channels: 2,
+                    rate: 48000,
+                    speaker_mask: 3,
+                },
+                streams: 1,
+                coupled: 1,
+                samples: frame_size.try_into()?,
+                map: vec![0, 1],
+            },
+            true,
+        )?;
+        Ok(decoder)
+    }
+
+    fn configure(&mut self, config: &OpusConfig, fixed: bool) -> Result<()> {
         let Format {
             channels,
             rate,
             speaker_mask,
-        } = self.format;
-        let coded = u32::from(self.streams) + u32::from(self.coupled);
-        if self.streams == 0
-            || self.coupled > self.streams
-            || coded > 255
-            || channels == 0
-            || self.map.len() != channels as usize
+        } = config.format;
+        // Independently bound any PCM returned by the worker. The worker
+        // validates the codec stream mapping before handing it to libopus.
+        if !(1..=255).contains(&channels)
+            || config.map.len() != channels as usize
             || (speaker_mask != 0 && speaker_mask.count_ones() != channels)
-            || self.map.iter().any(|&v| v != 255 && u32::from(v) >= coded)
+            || !matches!(rate, 8000 | 12000 | 16000 | 24000 | 48000)
+            || !(1..=rate * 120 / 1000).contains(&config.samples)
+            || !config.samples.is_multiple_of(rate / 400)
         {
-            return Err("invalid Opus channel mapping".into());
+            return Err("invalid Opus format or concealment duration".into());
         }
-        let mut err = 0;
-        // SAFETY: one mapping byte per output channel. libopus validates
-        // codec sample rates before we size a PCM buffer for the format.
-        let decoder = Decoder(
-            NonNull::new(unsafe {
-                opus_multistream_decoder_create(
-                    rate.try_into()?,
-                    channels.try_into()?,
-                    self.streams.into(),
-                    self.coupled.into(),
-                    self.map.as_ptr(),
-                    &mut err,
-                )
-            })
-            .ok_or("Opus decoder does not support this format")?,
-        );
-        // The decoder can return up to 120 ms. Only packet loss concealment
-        // needs the negotiated duration, expressed in 2.5 ms increments.
-        let max_frames = (u64::from(rate) * 120 / 1000) as u32;
-        if self.samples == 0
-            || self.samples > max_frames
-            || !self.samples.is_multiple_of(rate / 400)
-        {
-            return Err("invalid Opus concealment duration".into());
+        let limit = if fixed {
+            config.samples
+        } else {
+            rate * 120 / 1000
+        };
+        let mut wire = vec![b'F'];
+        wire.extend_from_slice(&rate.to_le_bytes());
+        wire.extend_from_slice(&(config.samples as u16).to_le_bytes());
+        wire.extend_from_slice(&(limit as u16).to_le_bytes());
+        wire.extend_from_slice(&[config.streams, config.coupled]);
+        wire.extend_from_slice(&config.map);
+        if self.worker.request(&wire, 1)? != [1] {
+            return Err("Opus decoder does not support this format or channel mapping".into());
         }
-        let count = (max_frames as usize)
-            .checked_mul(channels as usize)
-            .ok_or("PCM size overflow")?;
-        Ok((decoder, vec![0; count]))
+        self.channels = channels as usize;
+        self.samples = config.samples as usize;
+        self.limit = limit as usize;
+        Ok(())
+    }
+
+    pub(crate) fn decode(&mut self, packet: &[u8], pcm: &mut Vec<i16>) -> Result<c_int> {
+        let (limit, channels) = (self.limit, self.channels);
+        let reply = self.packet(packet)?;
+        unpack_pcm(&reply, limit, channels, pcm)
+    }
+
+    // Forward the checked wire representation to the disposable device
+    // process. Only the session backend opens a channel to the core sandbox.
+    pub(crate) fn packet(&mut self, packet: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+        if self.channels == 0 || packet.len() > PACKET_BUDGET {
+            return Err("missing Opus format or oversized packet".into());
+        }
+        let capacity = if packet.is_empty() {
+            self.samples
+        } else {
+            self.limit
+        };
+        let reply = self
+            .worker
+            .request_with(4 + capacity * self.channels * 2, |request| {
+                request.reserve(1 + packet.len());
+                request.push(b'P');
+                request.extend_from_slice(packet);
+                Ok(())
+            })?;
+        validate_pcm(&reply, capacity, self.channels)?;
+        Ok(reply)
     }
 }
 
-pub fn sink(ch: u8) -> Result<()> {
-    serve(ch, std::io::stdin().lock(), std::io::stdout().lock())
+fn validate_pcm(reply: &[u8], capacity: usize, channels: usize) -> Result<c_int> {
+    let (count, bytes) = reply
+        .split_first_chunk::<4>()
+        .ok_or("short Opus worker reply")?;
+    let frames = c_int::from_le_bytes(*count);
+    let returned = frames.max(0) as usize;
+    if returned > capacity || bytes.len() != returned * channels * 2 {
+        return Err("invalid Opus worker frame count or PCM size".into());
+    }
+    Ok(frames)
 }
 
-fn serve(ch: u8, mut input: impl Read, mut stdout: impl Write) -> Result<()> {
+pub(crate) fn unpack_pcm(
+    reply: &[u8],
+    capacity: usize,
+    channels: usize,
+    pcm: &mut Vec<i16>,
+) -> Result<c_int> {
+    let frames = validate_pcm(reply, capacity, channels)?;
+    let bytes = &reply[4..];
+    pcm.clear();
+    pcm.extend(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes),
+    );
+    Ok(frames)
+}
+
+pub fn sink(ch: u8, pcm_only: bool) -> Result<()> {
+    serve(
+        ch,
+        pcm_only,
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+    )
+}
+
+fn serve(ch: u8, pcm_only: bool, mut input: impl Read, mut stdout: impl Write) -> Result<()> {
     if ch == 0 {
         return Err("missing initial channel count".into());
     }
@@ -615,13 +695,17 @@ fn serve(ch: u8, mut input: impl Read, mut stdout: impl Write) -> Result<()> {
         rate: 48_000,
         speaker_mask: 0,
     };
+    let mut decoder = if pcm_only {
+        None
+    } else {
+        Some(Decoder::new(Worker::MODULE.id)?)
+    };
+    let mut configured = false;
     let mut device = output(format, || sdl_output(format))?;
     let reports = device.reports();
     let mut reply = None;
     stdout.write_all(&[if reports { 2 } else { 1 }])?;
     stdout.flush()?;
-    let mut decoder = None;
-    let mut conceal = 0;
     let mut muted = false;
     let mut packet = Vec::new();
     let mut pcm = Vec::new();
@@ -638,6 +722,8 @@ fn serve(ch: u8, mut input: impl Read, mut stdout: impl Write) -> Result<()> {
         input.read_exact(&mut tag)?;
         match u16::from_le_bytes(tag) {
             DRAIN => {
+                drop(decoder);
+                drop(device);
                 stdout.write_all(&submitted.to_le_bytes())?;
                 stdout.flush()?;
                 return Ok(());
@@ -653,7 +739,15 @@ fn serve(ch: u8, mut input: impl Read, mut stdout: impl Write) -> Result<()> {
             }
             code @ (CONFIG | FORMAT) => {
                 let config = OpusConfig::read(&mut input, code == CONFIG)?;
-                let (next, buffer) = config.decoder()?;
+                let reconfigure = configured;
+                if let Some(decoder) = &mut decoder {
+                    decoder.configure(&config, false)?;
+                } else if !(1..=255).contains(&config.format.channels)
+                    || !matches!(config.format.rate, 8000 | 12000 | 16000 | 24000 | 48000)
+                {
+                    return Err("invalid PCM format".into());
+                }
+                configured = true;
                 let actual = config.format;
                 eprintln!(
                     "[audio] Opus configuration: channels={} rate={} streams={} coupled={}",
@@ -665,14 +759,11 @@ fn serve(ch: u8, mut input: impl Read, mut stdout: impl Write) -> Result<()> {
                     if reports != device.reports() {
                         return Err("audio worker provider capabilities changed".into());
                     }
-                } else if decoder.is_some() {
+                } else if reconfigure {
                     device.clear();
                 }
                 format = actual;
                 device.layout(format.speaker_mask);
-                pcm = buffer;
-                conceal = config.samples as c_int;
-                decoder = Some(next);
             }
             tag => {
                 let n = if tag == LARGE_PACKET {
@@ -682,40 +773,38 @@ fn serve(ch: u8, mut input: impl Read, mut stdout: impl Write) -> Result<()> {
                 } else {
                     tag as usize
                 };
-                if n > PACKET_BUDGET {
+                if n > (if pcm_only {
+                    4 + 5760 * 255 * 2
+                } else {
+                    PACKET_BUDGET
+                }) {
                     return Err("audio packet exceeds worker memory budget".into());
                 }
                 packet.resize(n, 0);
                 input.read_exact(&mut packet)?;
                 reply = reports.then(WorkerReport::default);
                 received += 1;
-                if received == 1 || received % 500 == 0 {
+                if received == 1 || received.is_multiple_of(500) {
                     eprintln!(
                         "[audio] received={received} submitted={submitted} peak={peak} configured={} muted={muted}",
-                        decoder.is_some()
+                        configured
                     );
                     peak = 0;
                 }
-                let Some(d) = &decoder else { continue };
-                let channels = format.channels as usize;
-                let (data, capacity) = if packet.is_empty() {
-                    (ptr::null(), conceal)
+                if !configured {
+                    continue;
+                }
+                let got = if let Some(decoder) = &mut decoder {
+                    decoder.decode(&packet, &mut pcm)?
                 } else {
-                    (packet.as_ptr(), (pcm.len() / channels) as c_int)
+                    unpack_pcm(
+                        &packet,
+                        format.rate as usize * 120 / 1000,
+                        format.channels as usize,
+                        &mut pcm,
+                    )?
                 };
-                // SAFETY: capacity is in frames per output channel. Both
-                // buffers and the decoder remain live throughout the call.
-                let got = unsafe {
-                    opus_multistream_decode(
-                        d.0.as_ptr(),
-                        data,
-                        n as c_int,
-                        pcm.as_mut_ptr(),
-                        capacity,
-                        0,
-                    )
-                };
-                if !(1..=capacity).contains(&got) {
+                if got <= 0 {
                     if !bad_decode {
                         crate::incident::warn(
                             "audio.decode",
@@ -728,9 +817,8 @@ fn serve(ch: u8, mut input: impl Read, mut stdout: impl Write) -> Result<()> {
                     continue;
                 }
                 bad_decode = false;
-                let decoded = &pcm[..got as usize * channels];
-                peak = peak.max(decoded.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0));
-                if !muted && device.submit(decoded)? {
+                peak = peak.max(pcm.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0));
+                if !muted && device.submit(&pcm)? {
                     submitted += 1;
                     if reports {
                         reply = Some(device.report().unwrap_or_default());
@@ -779,6 +867,45 @@ pub fn fixture(signal: &std::sync::atomic::AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multistream_reconfiguration_replaces_decoder_and_plc_timing() {
+        let mut decoder = Decoder::new(Worker::MODULE.id).unwrap();
+        let mut output = Vec::new();
+        assert!(decoder.decode(&[], &mut output).is_err());
+        for (channels, rate) in [(1, 16_000), (4, 24_000), (12, 48_000)] {
+            let format = OpusConfig {
+                format: Format {
+                    channels,
+                    rate,
+                    speaker_mask: (1 << channels) - 1,
+                },
+                streams: channels.div_ceil(2) as u8,
+                coupled: (channels / 2) as u8,
+                samples: rate / 200,
+                map: (0..channels as u8).collect(),
+            };
+            decoder.configure(&format, false).unwrap();
+            let frames = decoder.decode(&[], &mut output).unwrap();
+            assert_eq!(frames, format.samples as c_int);
+            assert_eq!(output.len(), (channels * format.samples) as usize);
+        }
+    }
+
+    #[test]
+    fn broker_checks_worker_pcm_against_the_negotiated_format() {
+        let mut out = Vec::new();
+        let packet = [1, 0, 0, 0, 1, 0, 255, 255];
+        assert_eq!(unpack_pcm(&packet, 1, 2, &mut out).unwrap(), 1);
+        assert_eq!(out, [1, -1]);
+        assert!(unpack_pcm(&packet[..3], 1, 2, &mut out).is_err());
+        assert!(unpack_pcm(&packet, 0, 2, &mut out).is_err());
+        assert!(unpack_pcm(&packet, 1, 1, &mut out).is_err());
+        assert!(unpack_pcm(&packet[..7], 1, 2, &mut out).is_err());
+        assert!(unpack_pcm(&[255; 5], 1, 2, &mut out).is_err());
+        assert_eq!(unpack_pcm(&[255; 4], 1, 2, &mut out).unwrap(), -1);
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn worker_preserves_variable_mapping_rate_and_layout() {

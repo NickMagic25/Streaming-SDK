@@ -178,12 +178,11 @@ pub unsafe extern "C" fn m7_plugins_request(
 ) -> *mut c_char {
     call(null_mut(), || {
         let m = unsafe { manager(p)? };
-        // The longest command is save-settings with three arguments.
-        if !(1..=4).contains(&argc) {
+        let mut args = [""; manager::protocol::MAX_ARGUMENTS];
+        if !(1..=args.len()).contains(&(argc as usize)) {
             return Err("invalid plugin command length".into());
         }
         check(argv, "invalid plugin arguments")?;
-        let mut args = [""; 4];
         let args = &mut args[..argc as usize];
         for (out, &arg) in args
             .iter_mut()
@@ -548,6 +547,16 @@ mod tests {
             let state = c"state".as_ptr();
             assert!(m7_plugins_request(m, 1, &c"invalid".as_ptr()).is_null());
             assert_eq!(CStr::from_ptr(m7_plugins_error_code()), c"invalid_request");
+            let release = [
+                c"install-release".as_ptr(),
+                c"relative.zip".as_ptr(),
+                c"zip".as_ptr(),
+                c"0000000000000000000000000000000000000000000000000000000000000000".as_ptr(),
+                c"example.invert".as_ptr(),
+            ];
+            // All five arguments reach the manager, which rejects relative ZIP paths.
+            assert!(m7_plugins_request(m, release.len() as u32, release.as_ptr()).is_null());
+            assert_eq!(CStr::from_ptr(m7_plugins_error_code()), c"invalid_package");
             assert!(m7_plugins_request(m, 0, null()).is_null());
             assert_eq!(CStr::from_ptr(m7_plugins_error_code()), c"failed");
             assert!(m7_plugins_request(m, u32::MAX, &state).is_null());
@@ -631,8 +640,8 @@ mod tests {
                 assert!(!json.is_null(), "{}", error());
                 m7_plugins_free(json);
             };
-            let id = c"moonlight.southpaw";
-            apply(&[c"install", c"moonlight:collection", id]);
+            let id = c"tsuki.southpaw";
+            apply(&[c"install", c"tsuki:collection", id]);
             apply(&[c"enable", id]);
             let active = m7_plugins_face_map(m);
             assert!(!active.is_null(), "{}", error());
@@ -685,8 +694,8 @@ mod tests {
             );
             let install = [
                 c"install".as_ptr(),
-                c"moonlight:collection".as_ptr(),
-                c"moonlight.shadow-lift".as_ptr(),
+                c"tsuki:collection".as_ptr(),
+                c"tsuki.shadow-lift".as_ptr(),
             ];
             let reply = m7_plugins_request(a, 3, install.as_ptr());
             assert!(!reply.is_null(), "{}", error());

@@ -1,6 +1,8 @@
 //! Host device-output providers selected from operator-pinned SDK releases.
+#[cfg(feature = "host")]
 use streaming_updates::{Module, TARGET, library_format};
 
+#[cfg(feature = "host")]
 pub const POINTER: Module = Module {
     id: "host.pointer",
     contract: "pointer-output/1",
@@ -11,6 +13,7 @@ pub const POINTER: Module = Module {
 };
 
 #[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(feature = "host")]
 pub const VHF: Module = Module {
     id: "host.vhf",
     contract: "vhf-port/1",
@@ -21,8 +24,10 @@ mod contact;
 pub use contact::{Contact, Phase, Sample, Tool};
 #[cfg(any(windows, target_os = "linux"))]
 mod abi;
+#[cfg(all(feature = "host", any(windows, target_os = "linux")))]
+pub use abi::Pointer;
 #[cfg(any(windows, target_os = "linux"))]
-pub use abi::{Pointer, Request};
+pub use abi::Request;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 pub mod platform;
@@ -30,9 +35,12 @@ pub mod platform;
 #[path = "windows.rs"]
 pub mod platform;
 #[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(feature = "host")]
 pub mod vhf;
 
 #[cfg(any(windows, target_os = "linux"))]
+#[cfg(feature = "host")]
 pub mod desktop;
 #[cfg(any(windows, target_os = "linux"))]
+#[cfg(feature = "host")]
 pub use desktop::DESKTOP;

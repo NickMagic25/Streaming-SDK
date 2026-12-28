@@ -236,7 +236,7 @@ struct M7Display {
   uint32_t retiredPixels{}, changedPixels{};
   uint32_t filterSettings[2]{};
   unsigned current{};
-  uint64_t decodeSubmit{}, acquireStart{}, acquireEnd{}, drawSubmit{}, traceId{};
+  uint64_t decodeSubmit{}, traceDecodeSubmit{}, acquireStart{}, acquireEnd{}, drawSubmit{}, traceId{};
   PFN_vkGetCalibratedTimestampsKHR deviceClock{};
   float tickNs{};
   uint64_t tickMask{}, decodeUs{}, drawUs{}, projectionUs{}, originalUs{};
@@ -524,9 +524,7 @@ struct M7Display {
       std::fprintf(stderr, "[vulkan] PyroWave decode on %s queue, family %u\n",
                    compute ? "dedicated compute" : "graphics",
                    qci[compute ? 1 : 0].queueFamilyIndex);
-    if (window) {
-      resize();
-    } else {
+    if (!window) {
       extent = {uint32_t(width), uint32_t(height)};
       format.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
       copySupported = true;
@@ -541,6 +539,11 @@ struct M7Display {
     setupPipeline();
     for (auto &s : slots)
       setupSlot(s, width, height, full);
+    // Allocate both sets of decode planes before the initial swapchain.
+    // Five 4K scanout images can otherwise claim ~160 MiB of the Deck's
+    // local heap before the planes used by every decode are allocated.
+    if (window)
+      resize();
     if (smoothing) {
       createImage(candidates, tileGrid, fieldFormat,
                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -554,10 +557,9 @@ struct M7Display {
         reserveFallback();
       }
     }
-    if (window) {
-      // Map the native surface while the transport connects. Otherwise
-      // fullscreen activation and desktop effects cost the first video frames.
-      // No history, timestamp samples or presentation feedback for this clear.
+    // A Wayland present can attach a buffer even to a hidden SDL window.
+    // Only warm a visible surface. Launcher handoff waits for actual video.
+    if (window && !(SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN)) {
       beginDraw(slots[0]);
       if (fallback.image)
         render(slots[0].draw, fallback, extent, VK_NULL_HANDLE);
@@ -1550,7 +1552,7 @@ struct M7Display {
                    " vk_enter=%" PRIu64 " vk_leave=%" PRIu64 " vk_result=%d lead=%" PRIu64
                    " wsi_ns=%" PRIu64 " wsi_domain=%d wsi_error_ns=%" PRIu64 " image=%u"
                    " wsi=%s wsi_before=%" PRIu64 " wsi_after=%" PRIu64 " wsi_retries=%u\n",
-                   traceId, projectedSteps ? 0 : decodeSubmit, acquireStart, acquireEnd,
+                   traceId, traceDecodeSubmit, acquireStart, acquireEnd,
                    drawSubmit, timing.enter, timing.leave, int(result), leadUs,
                    timing.requestedNs, int(timing.clock.timeDomain), timing.deviationNs, index,
                    timing.status, timing.sampleStart, timing.sampleEnd, timing.retries);
@@ -1666,6 +1668,13 @@ int m7_display_upload(M7Display *d, const uint8_t *planes, size_t length) {
   if (!d || d->input == M7_INPUT_DIRECT)
     return failure("not a planar display");
   return protect([&]() { return d->decode(planes, length, nullptr, 0, 0); });
+}
+// During a timed present the worker owns the swapchain and graphics
+// queue. Only an independent decode on the separate compute queue can
+// overlap it. A history release would submit to graphics as well.
+int m7_display_can_overlap_decode(const M7Display *d) {
+  return d->input == M7_INPUT_DIRECT && d->playout && d->timedFifo && d->compute && d->compute != d->queue &&
+         !d->historyRead && !d->reading && !d->slots[d->current].decodePending;
 }
 int m7_display_decode(M7Display *d, const uint8_t *bytes, size_t length,
                       const M7PyroPacket *packets, size_t count,
@@ -1815,6 +1824,8 @@ void m7_display_end_trace(M7Display *d) {
 void m7_display_trace(M7Display *d, uint64_t (*clock)(), uint64_t serial) {
   d->timing.traceClock = clock;
   d->traceId = serial;
+  // The next compute submission may precede this image's presentation.
+  d->traceDecodeSubmit = d->projectedSteps ? 0 : d->decodeSubmit;
   auto &s = d->slots[d->current ^ 1];
   if (serial && s.recordedQueries >= 4 && s.recordedQueries <= 16)
     s.traceIds[s.recordedQueries/2-2] = serial;

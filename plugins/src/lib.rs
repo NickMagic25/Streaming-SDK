@@ -47,6 +47,7 @@ pub struct Manager {
     paths: Paths,
     builtins: std::sync::Arc<[Descriptor]>,
     linked_defaults: std::sync::Arc<Vec<packaged::Provider>>,
+    bundled_providers_only: bool,
 }
 
 impl Manager {
@@ -61,6 +62,7 @@ impl Manager {
             paths,
             builtins: Default::default(),
             linked_defaults: Default::default(),
+            bundled_providers_only: false,
         })
     }
 

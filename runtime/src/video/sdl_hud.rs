@@ -86,7 +86,7 @@ pub(super) struct Hud {
     layout: StatsLayout,
     presentation: Option<streaming_hud::Presentation>,
     feed: bool,
-    enabled: bool,
+    pub(super) enabled: bool,
     failed: bool,
     codec: CString,
     mode: Mode,
@@ -94,10 +94,11 @@ pub(super) struct Hud {
 
 impl Hud {
     pub fn new(mode: Mode, profile: Profile, vrr: Option<VrrSettings>) -> Self {
+        let settings = vrr.map(|v| v.for_stream(mode.fps));
         unsafe {
             ml_stats_start(
                 ml_frame_clock(),
-                vrr.as_ref().map_or(std::ptr::null(), |v| v.0.as_ptr()),
+                settings.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
             )
         };
         let name = match profile.0 {
@@ -142,7 +143,11 @@ impl Hud {
         if let Some(handle) = self.handle.take() {
             unsafe { ml_sdl_hud_close(handle.as_ptr()) };
         }
-        self.presentation = streaming_hud::Presentation::for_layout(layout);
+        self.presentation = if crate::plugins::authority::isolated() {
+            None
+        } else {
+            streaming_hud::Presentation::for_layout(layout)
+        };
         self.layout = self.presentation.as_ref().map_or(layout, |p| p.layout);
         self.feed = feed;
         if feed && !self.ensure_history() {

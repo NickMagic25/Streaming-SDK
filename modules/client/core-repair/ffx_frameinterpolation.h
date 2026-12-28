@@ -43,7 +43,7 @@ InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x
 {
     InterpolationSourceColor result = NewInterpolationSourceColor();
 
-    // Moonlight 7: retime the symmetric half-displacement to the native
+    // Tsuki: retime the symmetric half-displacement to the native
     // presenter's phase between these two real pictures.
     FfxFloat32x2 fReprojectedUv = fUv + fMotionVector * (isCurrent ? 2-2*phase : 2*phase);
     // The video adapter rejects the border before dispatching a pixel.

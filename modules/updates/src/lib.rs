@@ -212,7 +212,13 @@ impl<'a> Store<'a> {
         }
         let mut root = path.with_extension("installed").join(m.id).join(m.target);
         if let Some(release) = &source.release {
-            root.push(&release.channel);
+            // Preserve selected versions, replay protection and rollback history
+            // when the daily channel is renamed from Nightly to Pre-Release.
+            root.push(if release.channel == "pre-release" {
+                "nightly"
+            } else {
+                &release.channel
+            });
         }
         // Private ABI builds may reuse a logical ID previously used for a
         // portable bridge. Keep rollback and replay protection per baseline.

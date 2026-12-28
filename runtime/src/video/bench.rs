@@ -793,7 +793,8 @@ fn paced(o: &Options, clip: &mut Clip, signal: &AtomicBool) -> Result<Measured> 
         clear_times();
         let unit = clip.next();
         let begin = now();
-        decoder.send(unit)?;
+        let meta = decoder.metadata(unit)?;
+        decoder.send(unit, meta)?;
         let mut times = [[0; 2]; 4];
         if let Some(direct) = &mut direct {
             direct.receive(&mut decoder, &mut frame, unit.sequence)?;

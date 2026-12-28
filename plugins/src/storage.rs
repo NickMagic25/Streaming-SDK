@@ -71,7 +71,7 @@ fn var(name: &str) -> Option<PathBuf> {
 }
 
 fn profile_dir(id: &str, os: Platform, get: GetPath<'_>) -> Result<PathBuf> {
-    // Preserve the historical config location exactly (including on macOS and in portable mode).
+    // Pairings stay in the user profile even in portable mode.
     let base = match os {
         Platform::Windows => get("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?,
         _ => match get("XDG_CONFIG_HOME").filter(|p| !p.as_os_str().is_empty()) {
@@ -348,7 +348,7 @@ pub fn ensure_plugin_root(paths: &Paths, id: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
-    const APP_ID: &str = "moonlight-7";
+    const APP_ID: &str = "tsuki";
 
     fn package(dir: &Path) -> PathBuf {
         let exe = dir.join("backend");
@@ -544,7 +544,7 @@ mod tests {
             assert!(resolve(APP_ID, &exe, os, &get, false).unwrap().is_none());
             assert!(!base.exists());
             let created = resolve(APP_ID, &exe, os, &get, true).unwrap().unwrap();
-            assert_eq!(created, base.join("moonlight-7/plugins"));
+            assert_eq!(created, base.join("tsuki/plugins"));
             assert_eq!(
                 Some(created),
                 resolve(APP_ID, &exe, os, &get, false).unwrap()
@@ -569,17 +569,17 @@ mod tests {
         let get = |key: &str| Some(root.join(key));
         assert_eq!(
             profile_dir(APP_ID, Platform::Windows, &get).unwrap(),
-            root.join("LOCALAPPDATA/moonlight-7")
+            root.join("LOCALAPPDATA/tsuki")
         );
         for os in [Platform::Xdg, Platform::Mac] {
             assert_eq!(
                 profile_dir(APP_ID, os, &get).unwrap(),
-                root.join("XDG_CONFIG_HOME/moonlight-7")
+                root.join("XDG_CONFIG_HOME/tsuki")
             );
             let home_only = |key: &str| (key == "HOME").then(|| root.join("HOME"));
             assert_eq!(
                 profile_dir(APP_ID, os, &home_only).unwrap(),
-                root.join("HOME/.config/moonlight-7")
+                root.join("HOME/.config/tsuki")
             );
         }
     }
@@ -592,7 +592,7 @@ mod tests {
         let personal = tmp.path().join("per-user");
         let get = |_: &str| Some(personal.clone());
         // The existing pairing root is preserved rather than migrated, on every platform.
-        let profile = personal.join("moonlight-7");
+        let profile = personal.join("tsuki");
         create_directory(&profile, true).unwrap();
         for os in [Platform::Xdg, Platform::Windows, Platform::Mac] {
             assert_eq!(profile_dir(APP_ID, os, &get).unwrap(), profile);
@@ -652,11 +652,11 @@ mod tests {
         fs::create_dir(&base).unwrap();
         let get = |_: &str| Some(base.clone());
         let marker = pkg.join("portable.dat");
-        symlink(&outside, base.join("moonlight-7")).unwrap();
+        symlink(&outside, base.join("tsuki")).unwrap();
         for create in [true, false] {
             assert!(resolve(APP_ID, &exe, Platform::Xdg, &get, create).is_err());
         }
-        fs::remove_file(base.join("moonlight-7")).unwrap();
+        fs::remove_file(base.join("tsuki")).unwrap();
         symlink(&outside, &marker).unwrap();
         assert!(resolve(APP_ID, &exe, Platform::Xdg, &get, true).is_err());
         fs::remove_file(&marker).unwrap();
@@ -688,8 +688,8 @@ mod tests {
                 .is_none()
         );
         assert!(resolve(APP_ID, &exe, Platform::Xdg, &get, true).is_err());
-        assert!(!base.join("moonlight-7").exists());
-        create_directory(&base.join("moonlight-7/plugins"), true).unwrap();
+        assert!(!base.join("tsuki").exists());
+        create_directory(&base.join("tsuki/plugins"), true).unwrap();
         assert!(resolve(APP_ID, &exe, Platform::Xdg, &get, false).is_err());
     }
 

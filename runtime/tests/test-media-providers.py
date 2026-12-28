@@ -5,11 +5,13 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 
+run_provider = runpy.run_path(str(Path(__file__).with_name("provider_outputs.py")))["run_provider"]
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / "runtime/native"
 SDK = ROOT / "client"
@@ -33,13 +35,20 @@ def test(package, backend, runtime):
     directory = package / "core-plugins"
     directory.mkdir()
     report = package / "events"
+    report.touch()
     env = dict(os.environ, HOME=str(package), XDG_DATA_HOME=str(package / "data"),
                XDG_CONFIG_HOME=str(package / "config"), SDL_VIDEODRIVER="dummy",
                SDL_AUDIODRIVER="dummy", M7_TEST_REPORT=str(report), PYTHONUTF8="1")
 
+    env.pop("M7_CORE_SANDBOX", None)
+    native = dict(env, M7_CORE_SANDBOX="off")
+    playback = env
+
     def run(*args, fail="", ok=True):
-        result = subprocess.run([exe, *args], cwd=package, timeout=15, encoding="utf-8",
-                                capture_output=True, env=dict(env, M7_TEST_FAILURE=fail))
+        mode = env if args[:2] == ("plugins", "manage") else playback
+        result = run_provider([exe, *args], cwd=package, timeout=15, encoding="utf-8",
+                              outputs=dict(M7_TEST_REPORT=report), capture_output=True,
+                              env=dict(mode, M7_TEST_FAILURE=fail))
         assert (result.returncode == 0) == ok, (args, fail, result)
         if not ok:
             assert result.returncode > 0, result  # reject a crash
@@ -81,13 +90,17 @@ def test(package, backend, runtime):
 
     def events():
         lines = report.read_text().splitlines()
-        report.unlink()
+        report.write_bytes(b"")
         return lines
 
+    # Test stock audio before installing the shared-library replacements.
+    subprocess.run([sys.executable, ROOT / "runtime/tests/check-local-audio.py", exe],
+                   cwd=package, env=env, check=True, timeout=20)
     # Use a dummy SDL window throughout. The linked Windows renderer requires
     # a real DXGI display, so install the test presenter before the first run.
     if WINDOWS:
         bind("video-render")
+        playback = native
     # Compare changes at the decoder and renderer boundaries on the same clip.
     baseline, rendered = video()
     assert baseline == rendered
@@ -96,6 +109,7 @@ def test(package, backend, runtime):
     assert video("--grayscale") == [baseline, baseline]
     compile_module(LEVELS, EXAMPLES / "levels.c")
     shutil.copy2(EXAMPLES / "video-filter.json", directory)
+    playback = native
     assert LEVELS in run("plugins", "check-media")
     original, lighter = video()
     assert original == baseline and lighter != original
@@ -109,8 +123,8 @@ def test(package, backend, runtime):
                                      cwd=package, env=env, encoding="utf-8")
     assert "enabled=false" in edited and "strength=9" in edited
     assert video() == [baseline, baseline]
-    manage("install", "moonlight:collection", "moonlight.shadow-lift")
-    manage("enable", "moonlight.shadow-lift")
+    manage("install", "tsuki:collection", "tsuki.shadow-lift")
+    manage("enable", "tsuki.shadow-lift")
     signed, adjusted = video("--managed-plugins")
     assert signed == baseline and adjusted not in (baseline, lighter, darker)
     subprocess.check_output([*frontend, "--reset"], cwd=package, env=env)
@@ -154,7 +168,7 @@ def test(package, backend, runtime):
     for name in filters:
         (directory / f"video-filter.{name}.json").unlink()
     if WINDOWS:
-        report.unlink()
+        report.write_bytes(b"")
     shutil.copy2(EXAMPLES / "video-filter.json", directory)
     assert video() == [baseline, lighter]
     print("Two filters that do not know each other: the user picks one, and nothing changes before that.")
@@ -230,7 +244,7 @@ def test(package, backend, runtime):
                                           for e in ("opened 0 0", "closed 60 1")])
     for fault in ("repair-short", "repair-reset", "repair-missing"):
         assert "repair" in run("plugins", "check-media", fail=fault, ok=False)
-    assert not report.exists()  # preflight opens no devices
+    assert not report.read_bytes()  # preflight opens no devices
     decoded, shifted = video(fail="skip")
     assert decoded not in (baseline, shifted)
     assert sorted(events()) == sorted([f"{s} {e}" for s in ("video-render", "video-decode")
@@ -239,14 +253,14 @@ def test(package, backend, runtime):
     assert events() == ["controller-source opened 0 0", "controller-source closed 1 0"]
     for fault in ("battery-short", "battery-missing"):
         assert "controller battery" in run("plugins", "check-media", fail=fault, ok=False)
-    assert not report.exists()
+    assert not report.read_bytes()
     assert "No mapped gamepad" in run("input-status", fail="no-pad", ok=False)
     assert events() == ["controller-source opened 0 0", "controller-source closed 1 0"]
     assert "package controller" in run("input-status")
     assert events() == ["controller-source opened 0 0", "controller-source battery 1 0",
                         "controller-source closed 1 0"]
     subprocess.run([sys.executable, ROOT / "runtime/tests/check-local-audio.py", exe],
-                   cwd=package, env=env, check=True, timeout=20)
+                   cwd=package, env=native, check=True, timeout=20)
     assert events() == [f"audio-output {e}" for ch in (2, 6, 8)
                         for e in (f"opened {ch} 0", "closed 2 1")]
     if not WINDOWS:  # additional Unix-only stereo worker
@@ -259,7 +273,7 @@ def test(package, backend, runtime):
 
     for fault in ("null", "version", "short", "id", "contract", "missing"):
         assert "incompatible media provider" in run("plugins", "check-media", fail=fault, ok=False)
-    assert not report.exists()
+    assert not report.read_bytes()
     for fault in ("bad_family", "bad_count"):
         assert "invalid controller" in run("input-status", fail=fault, ok=False)
         assert events() == ["controller-source opened 0 0", "controller-source closed 1 0"]
@@ -275,17 +289,17 @@ def test(package, backend, runtime):
     for args, options in [([], {}), (["--clock-only"], {"M7_TEST_CLOCK_ONLY": "1"}),
                           (["--pulse-only"], {"M7_TEST_PULSE_ONLY": "1"})]:
         subprocess.run([sys.executable, ROOT / "runtime/tests/check-local-audio.py", exe, "--reports", *args],
-                       cwd=package, env=dict(env, **options), check=True, timeout=20)
+                       cwd=package, env=dict(native, **options), check=True, timeout=20)
     if not WINDOWS:
         assert "queued to package output" in run("audio-fixture")
     compile_module("core.audio-output.test", NATIVE / "tests/data_output.c",
                    '-DSLOT="audio-output"', '-DSUFFIX="test"')
     subprocess.run([sys.executable, ROOT / "runtime/tests/check-local-audio.py", exe, "--variable"],
-                   cwd=package, env=dict(env, M7_TEST_OUTPUT=str(package / "decoded.pcm")),
+                   cwd=package, env=dict(native, M7_TEST_OUTPUT=str(package / "decoded.pcm")),
                    check=True, timeout=20)
     (directory / "video-decode.json").write_text("{}")
     assert "invalid video-decode binding" in run("video-fixture", CLIP, ok=False)
-    assert not report.exists()
+    assert not report.read_bytes()
     print("Malformed modules, failed starts and runtime errors were rejected with balanced cleanup.")
 
 

@@ -158,7 +158,32 @@ static void decodeQueueTest() {
   vkQueueSubmit = submit;
 }
 
+// Exercise the overlap gate without requiring two Vulkan queue families.
+static void overlapTest() {
+  M7Display d;
+  d.playout = true;
+  d.timedFifo = true;
+  d.queue = reinterpret_cast<VkQueue>(&d.slots[0]);
+  require(!m7_display_can_overlap_decode(&d), "missing compute queue");
+  d.compute = d.queue;
+  require(!m7_display_can_overlap_decode(&d), "graphics owns the same queue");
+  d.compute = reinterpret_cast<VkQueue>(&d.slots[1]);
+  require(m7_display_can_overlap_decode(&d), "separate compute queue unavailable");
+  d.historyRead = true;
+  require(!m7_display_can_overlap_decode(&d), "history release uses graphics");
+  d.historyRead = false;
+  d.slots[d.current].decodePending = true;
+  require(!m7_display_can_overlap_decode(&d), "overwriting an undrawn picture");
+  d.slots[d.current].decodePending = false;
+  d.input = M7_INPUT_FILTER;
+  require(!m7_display_can_overlap_decode(&d), "planar provider needs synchronous decode");
+  d.input = M7_INPUT_DIRECT;
+  d.timedFifo = false;
+  require(!m7_display_can_overlap_decode(&d), "FIFO clock unavailable");
+}
+
 static void metadataTest() {
+  overlapTest();
   decodeQueueTest();
   clockRetryTest();
   static VkHdrMetadataEXT sent;
@@ -1480,7 +1505,8 @@ int main(int argc, char **argv) try {
   const bool pq = !window || !std::strcmp(argv[3], "hdr");
   const bool repair = std::getenv("SOOKI_BENCH_REPAIR") != nullptr;
   std::unique_ptr<M7Display> d(
-      m7_display_open(window, subsampled ? 0x40000 : 0x80000, W, H, pq, 1, repair, 0, nullptr, 0, paced ? 116 : 0));
+      m7_display_open(window, subsampled ? 0x40000 : 0x80000, W, H, pq, 1, repair, 0, nullptr, 0,
+                      paced || std::getenv("SOOKI_BENCH_DECK_HOLD") ? 116 : 0));
   std::printf("3840x2160 %s RGB10, %s, FSR %s\n", subsampled ? "420" : "444",
               moving ? "alternating motion" : "repeated unit",
               repair ? "forced on every measured frame" : "off");

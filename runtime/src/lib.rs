@@ -60,10 +60,11 @@ pub use tsuki_sdk::{PresentHook, Submission, timing_feed, with_present_hook};
 const USAGE: &str = "Usage: {program} <command>\n\
     modules list | modules status|check|update|rollback ID\n\
     modules updater status|tick|check|update|rollback|policy [ID_OR_MODE]\n\
-    modules updater channel stable|nightly\n\
+    modules updater channel stable|pre-release\n\
     plugins manage COMMAND [ARGS]\n\
     plugins check-pacing [--require-timing-proposals]\n\
     plugins check-media\n\
+    plugins lock [COMMIT]\n\
     plugins list\n\
     plugins verify DIR TRUSTED-PUBLIC.pem\n\
     fixture\n\
@@ -88,7 +89,7 @@ const USAGE: &str = "Usage: {program} <command>\n\
       [--pad-map=DIR (requires --plugin-key)]
       SDL options [--repair-tolerance-us=US] [--verify-rgb] Linux options [--vaapi[=DEVICE]] [--wayland-feedback]\n\
     demo-video [--timing-feed=NEW-FILE] [--trace-dir=DIR] [--stats-layout=JSON-FILE] [--stats] [--overlay] [--pacing-sweep] [--check-backbuffer] [--presentation=MODE,VSYNC,PACING --vrr=SETTINGS --decoder=POLICY --ultra-low-latency | --fixed-composition-control]\n\
-    video-fixture LENGTH-PREFIXED-VIDEO [--mode=WIDTHxHEIGHTxFPS] [--decoder=auto|software|hardware] [--profile=CODEC] [--vaapi[=DEVICE] (Linux)] [--wayland-feedback (Linux)] [--managed-plugins] [--grayscale | --post-process=DIR --plugin-key=TRUSTED-PUBLIC.pem] [--overlay]\n\
+    video-fixture LENGTH-PREFIXED-VIDEO [--absolute-pacing] [--mode=WIDTHxHEIGHTxFPS] [--decoder=auto|software|hardware] [--profile=CODEC] [--vaapi[=DEVICE] (Linux)] [--wayland-feedback (Linux)] [--managed-plugins] [--grayscale | --post-process=DIR --plugin-key=TRUSTED-PUBLIC.pem] [--overlay]\n\
     data-stream-v1 audio-output|data-output\n\
     audio-fixture [--channels=2]";
 
@@ -209,11 +210,24 @@ fn usage() -> String {
 fn run() -> control::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _scope = plugins::authority::enter(&args)?;
     if plugins::manager().run_command(&args)? || plugins::native::preflight(&args)? {
         return Ok(());
     }
     match args.as_slice() {
         [] | ["--help" | "-h"] => println!("{}", usage()),
+        #[cfg(target_os = "linux")]
+        ["--native-filter-worker"] => plugins::sandbox::worker::serve()?,
+        ["plugins", "launcher-layout"] => {
+            use std::io::{Read, Write};
+            let mut request = Vec::new();
+            std::io::stdin().take(65).read_to_end(&mut request)?;
+            if request.len() > 64 {
+                return Err("oversized launcher request".into());
+            }
+            let mut worker = plugins::sdk_worker::Builtin::new("core.launcher-ui")?;
+            std::io::stdout().write_all(&worker.request(&request, 512)?)?;
+        }
         ["data-stream-v1", target] => plugins::native::extra::transfer(target)?,
         ["fixture"] if fixture() => {}
         ["fixture"] => return Err("unexpected fixture output".into()),
@@ -245,9 +259,29 @@ fn run() -> control::Result<()> {
                         token.store(true, Ordering::Release);
                     })?;
             }
-            session::stream(addr, app, &stop, options)?;
+            let mut first = Some(options);
+            plugins::launch::play(
+                || {
+                    let options = match first.take() {
+                        Some(options) => options,
+                        None => Stream::cli(flags)?,
+                    };
+                    session::stream(addr, app, &stop, options)
+                },
+                |stage, seconds| {
+                    println!("ui-stage {stage}");
+                    for _ in 0..u64::from(seconds) * 10 {
+                        if stop.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    !stop.load(Ordering::Acquire)
+                },
+            )?;
         }
-        ["--local-audio-worker", ch] => local_audio::sink(ch.parse()?)?,
+        ["--local-audio-worker", ch] => local_audio::sink(ch.parse()?, false)?,
+        ["--local-audio-worker", ch, "--pcm"] => local_audio::sink(ch.parse()?, true)?,
         #[cfg(legacy_stereo)]
         ["--audio-worker"] => audio::sink_process()?,
         #[cfg(legacy_stereo)]

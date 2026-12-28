@@ -87,12 +87,17 @@ mod managed {
     }
     pub static KEYS: LazyLock<Host> =
         LazyLock::new(|| load(&HOST, host_map).unwrap_or_else(|| host::KEYS.to_vec()));
-    pub fn vk(s: u32) -> Option<u8> {
+    /// A signed map replaces the entire keyboard layout. If present, an
+    /// unmapped scancode must remain unmapped even when the bundled mapping
+    /// comes from a worker in another process.
+    pub fn vk_override(s: u32) -> Option<Option<u8>> {
         static MAP: LazyLock<Option<Client>> = LazyLock::new(|| load(&CLIENT, client_map));
-        match super::package::map().or_else(|| MAP.as_ref()) {
-            Some(m) => m.get(&s).copied(),
-            None => client::vk(s),
-        }
+        super::package::map()
+            .or_else(|| MAP.as_ref())
+            .map(|m| m.get(&s).copied())
+    }
+    pub fn vk(s: u32) -> Option<u8> {
+        vk_override(s).unwrap_or_else(|| client::vk(s))
     }
     #[test]
     fn defaults_round_trip() {

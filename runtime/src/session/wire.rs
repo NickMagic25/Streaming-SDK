@@ -133,7 +133,8 @@ pub(super) struct Negotiated {
     pub flags: u32,
     pub fields: Vec<(String, i32)>,
     pub max_h264_level: u32,
-    pub capture_conflict: bool,
+    /// Reserved message IDs assigned to a higher-priority plugin.
+    pub claimed: Vec<u16>,
 }
 pub(super) fn describe(sdp: &str, reserved: &[u16], pyro: bool) -> Negotiated {
     if let Ok(mut state) = ACTIVE.lock()
@@ -144,11 +145,13 @@ pub(super) fn describe(sdp: &str, reserved: &[u16], pyro: bool) -> Negotiated {
             flags: active.answer.flags,
             fields: active.answer.fields.clone(),
             max_h264_level: active.plan.max_h264_level.unwrap_or_default().into(),
-            capture_conflict: active
+            claimed: active
                 .answer
                 .messages
                 .iter()
-                .any(|m| reserved.contains(&m.id)),
+                .map(|m| m.id)
+                .filter(|id| reserved.contains(id))
+                .collect(),
         }
     } else {
         Negotiated::default()
@@ -861,7 +864,7 @@ mod tests {
                     json!({"extensions":{"check_prepare":true,
                 "routes":[{"operation":"hold","path":"hold","scope":"prepare","method":"GET","write":true,"max_reply":64},
                           {"operation":"free","path":"free","scope":"release","method":"GET","write":true,"max_reply":64}],
-                "transport":{"units":true,"poll_ms":2,"channels":[{"offer":"x-a","value":1,"messages":message(6000)}]}}}),
+                "transport":{"units":true,"poll_ms":2,"channels":[{"offer":"x-a","value":1,"priority":1,"messages":message(6000)}]}}}),
                 ),
                 (
                     "b",
@@ -931,7 +934,10 @@ mod tests {
 
         let mut session = open(&["a", "b", "c"])?;
         assert_eq!(session.review(b"{}".to_vec())?, 1);
-        describe("a=x-a:1\na=x-b:1", &[], false);
+        // A higher-priority plugin takes only its own reserved ID. An
+        // independent native feature can still accept the other one.
+        let negotiated = describe("a=x-a:1\na=x-b:1", &[6000, 6002], false);
+        assert_eq!(negotiated.claimed, [6000]);
         let live = session.connected(json!({"app":42}))?;
         let mut sent = Vec::new();
         for _ in 0..500 {

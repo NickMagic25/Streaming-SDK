@@ -12,7 +12,7 @@ import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-NAMES = {"nightly": "Nightly", "stable": "Stable"}
+NAMES = {"pre-release": "Pre-Release", "stable": "Stable"}
 
 
 def require(condition, message):
@@ -176,26 +176,26 @@ class Release:
         return catalog(pins, channel, self.github.read(self.assets["latest.json"]))
 
 
-def promote(nightly, pins, stamp):
-    index, modules = nightly.current(pins, "nightly")
-    require(modules and str(index["stamp"]) == stamp, "expected the selected live Nightly")
-    require(modules.keys() == inventory(pins).keys(), "unexpected Nightly inventory")
+def promote(preview, pins, stamp):
+    index, modules = preview.current(pins, "pre-release")
+    require(modules and str(index["stamp"]) == stamp, "expected the selected live Pre-Release")
+    require(modules.keys() == inventory(pins).keys(), "unexpected Pre-Release inventory")
     blobs = {}
     for name, (module, contract, target) in inventory(pins).items():
         meta = modules[name]
         require((meta["id"], meta["contract"], meta["target"]) == (module, contract, target),
-                "unexpected Nightly contract")
+                "unexpected Pre-Release contract")
         sha256 = meta["sha256"]
         if sha256 not in blobs:
-            blobs[sha256] = nightly.github.read(nightly.assets[sha256])
+            blobs[sha256] = preview.github.read(preview.assets[sha256])
         data = blobs[sha256]
-        require(len(data) == meta["size"] and digest(data) == sha256, "Nightly digest mismatch")
+        require(len(data) == meta["size"] and digest(data) == sha256, "Pre-Release digest mismatch")
         checked(module, data, target)
     return index, modules, blobs
 
 
 def publish(github, pins, action, sha, key, directory, now, requested=""):
-    channel = "stable" if action in ("stable", "bootstrap") else "nightly"
+    channel = "stable" if action in ("stable", "bootstrap") else "pre-release"
     app = github.repo.removesuffix("-Modules")
     releases = github.pages("releases")
     dest = Release(github, channel, releases)
@@ -205,7 +205,7 @@ def publish(github, pins, action, sha, key, directory, now, requested=""):
         if old:
             return
         stamp, source, modules, blobs = 0, None, {}, {}
-    elif action == "nightly":
+    elif action == "pre-release":
         stamp, source = now, sha
         modules, blobs = assemble(pins, directory, previous, stamp)
         if modules == previous:
@@ -214,10 +214,10 @@ def publish(github, pins, action, sha, key, directory, now, requested=""):
         require(old.get("source") != sha, "different binaries for the same source revision")
         require(now > old_stamp, "clock moved backwards")
     else:
-        require(action == "stable" and requested, "manual promotion needs a Nightly ID")
-        index, modules, blobs = promote(Release(github, "nightly", releases), pins, requested)
+        require(action == "stable" and requested, "manual promotion needs a Pre-Release ID")
+        index, modules, blobs = promote(Release(github, "pre-release", releases), pins, requested)
         stamp, source = index["stamp"], index["source"]
-        require(stamp > old_stamp, "Nightly is already promoted or older than Stable")
+        require(stamp > old_stamp, "Pre-Release is already promoted or older than Stable")
         # A module may have changed and reverted between Stable promotions.
         for name, meta in modules.items():
             prior = previous.get(name, {})
@@ -238,7 +238,7 @@ def publish(github, pins, action, sha, key, directory, now, requested=""):
         dest.upload(name, data)
     dest.upload("latest.json", signed, replace=True)
     when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    description = (f"Nightly `{stamp}` · {when} · [{source[:10]}](https://github.com/{app}/commit/{source})"
+    description = (f"Pre-Release `{stamp}` · {when} · [{source[:10]}](https://github.com/{app}/commit/{source})"
                    if source else "Waiting for the first manual Stable promotion.")
     body = (f"{description}\n\nThis feed contains signed core modules for the built-in updater. "
             "Select the channel in the application. It verifies each payload before use.\n\n"
@@ -260,14 +260,14 @@ def main():
             "release repository or branch mismatch")
     github = GitHub(repo)
     if action in ("plan", "verify"):
-        release = Release(github, "nightly", github.pages("releases"))
-        index, previous = release.current(pins, "nightly")
+        release = Release(github, "pre-release", github.pages("releases"))
+        index, previous = release.current(pins, "pre-release")
         if action == "verify":
             rebuilt, _ = assemble(pins, Path("dist"), previous, 0)
             different = sorted(k for k in previous.keys() | rebuilt.keys()
                                if previous.get(k) != rebuilt.get(k))
-            require(not different, f"Nightly differs for {different}")
-            print(f"All {len(rebuilt)} targets match signed Nightly {index['stamp']}.")
+            require(not different, f"Pre-Release differs for {different}")
+            print(f"All {len(rebuilt)} targets match signed Pre-Release {index['stamp']}.")
             return
         stable = Release(github, "stable", github.pages("releases"))
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -280,7 +280,7 @@ def main():
     require(GitHub(app).api("commits/main")["sha"] == sha, "superseded checkout")
     key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(raw))
     publish(github, pins, action, sha, key, Path("dist"), int(time.time()),
-            os.environ.get("NIGHTLY_ID", ""))
+            os.environ.get("PRE_RELEASE_ID", ""))
 
 
 if __name__ == "__main__":

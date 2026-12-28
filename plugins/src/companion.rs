@@ -10,6 +10,10 @@ impl Manager {
     pub fn run_command(&self, args: &[&str]) -> Result<bool> {
         match args {
             ["plugins", "manage", args @ ..] => protocol::run(self, args)?,
+            ["plugins", "lock"] | ["plugins", "lock", _] => {
+                let pins = packaged::release_lock(self, args.get(2).copied())?;
+                println!("{}", serde_json::to_string_pretty(&pins)?);
+            }
             ["plugins", "list"] => {
                 for m in crate::core(self) {
                     println!(

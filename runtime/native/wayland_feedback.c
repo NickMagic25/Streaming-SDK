@@ -24,14 +24,18 @@ typedef uint64_t (*M7ReadHeader)(uint32_t sequence, uint32_t rtp, uint64_t deadl
 #include "fifo_trials.h"
 #include "presentation_timing.h"
 #include "stream_stats.h"
-#include <dlfcn.h>
+// The owning Request keeps this pacing stack alive through the last callback.
+// The loader resolves either SDK worker proxies or the chosen native module.
+void *ml_pacing_lookup(void *stack, const char *name);
 
 #define MAX_PENDING 8
+#define SETTLING_PRESENTS 2
 
 struct feedback {
     struct tracker *owner;
     struct wp_presentation_feedback *proxy;
-    uint64_t frame, trace_id;
+    uint64_t frame, trace_id, generation;
+    int retired;
     uint32_t output;
     // FIFO feedback is asynchronous. These belong to this wl_surface commit,
     // even if a second original or another identical swap ID is now queued.
@@ -79,7 +83,8 @@ struct tracker {
     struct hud_flip hud_flips[HUD_RECENT];
     const M7PacingV1 *api;
     Policy *policy;
-    void *module;
+    uint64_t (*last_interval)(Policy *);
+    void *pacing_stack;
     uint64_t target, timed, report_at, report_frames;
     unsigned flip_tolerance;
     int trace_slots;
@@ -146,6 +151,12 @@ struct tracker {
     int have_offset;
     int64_t offset;
     int suspended;
+    uint32_t surface_id;
+    int width, height;
+    int submitted_width, submitted_height;
+    unsigned settling;
+    uint64_t generation;
+    uint64_t retired_callbacks, resizing_withheld;
     uint64_t requested, presented, discarded, disposed, capacity, unavailable, inactive;
     uint64_t direct, hardware;
     // Compositor timestamps, independent of when the client drains its queue.
@@ -295,6 +306,7 @@ static uint64_t hud_intended(const struct tracker *t, const struct hud_packet *p
     if (!id || id != p->id || !t->hud_last_id || p->previous != t->hud_last_id ||
         !t->hud_previous.valid || !p->motion.valid || p->motion.hdr != t->hud_previous.hdr ||
         p->motion.seq != t->hud_previous.seq+1) return 0;
+    if (t->last_interval && id == t->hud_committed) return t->last_interval(t->policy);
     if (m7_pacing_has_intended_interval(t->api)) return p->intended;
     // Older providers cannot report their smoothing. Use adjacent RTP only.
     const uint32_t ticks = p->motion.rtp-t->hud_previous.rtp;
@@ -448,11 +460,25 @@ static void observe_flip(struct tracker *t, uint64_t id, uint64_t flip, uint64_t
     observe_sample(t, NULL, id, flip, target, now);
 }
 
+static int retire_callback(struct feedback *sample)
+{
+    if (!sample->retired) {
+        return 0;
+    }
+    ++sample->owner->retired_callbacks;
+    printf("[wayland] retired callback frame=%" PRIu64 " generation=%" PRIu64 " feedback=%u\n",
+           sample->frame, sample->generation, wl_proxy_get_id((struct wl_proxy *)sample->proxy));
+    fflush(stdout);
+    finish(sample);
+    return 1;
+}
+
 static void presented(void *data, struct wp_presentation_feedback *proxy,
                       uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
                       uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
 {
     struct feedback *sample = data;
+    if (retire_callback(sample)) return;
     struct tracker *t = sample->owner;
     t->trace_callback = sample->trace_id;
     const uint64_t callback = sample->trace_id ? ml_frame_clock() : 0;
@@ -626,10 +652,10 @@ static void presented(void *data, struct wp_presentation_feedback *proxy,
     }
     if (!t->log_frames) { finish(sample); return; }
     printf("[wayland] presented frame=%" PRIu64 " feedback=%u clock=%u seconds=%" PRIu64
-           " nanoseconds=%u refresh_ns=%u sequence=%" PRIu64 " flags=0x%x\n",
+           " nanoseconds=%u refresh_ns=%u sequence=%" PRIu64 " flags=0x%x generation=%" PRIu64 "\n",
            sample->frame, wl_proxy_get_id((struct wl_proxy *)proxy), sample->owner->clock,
            (uint64_t)sec_hi << 32 | sec_lo, nsec, refresh,
-           (uint64_t)seq_hi << 32 | seq_lo, flags);
+           (uint64_t)seq_hi << 32 | seq_lo, flags, sample->generation);
     fflush(stdout);
     finish(sample);
 }
@@ -637,6 +663,7 @@ static void presented(void *data, struct wp_presentation_feedback *proxy,
 static void discarded(void *data, struct wp_presentation_feedback *proxy)
 {
     struct feedback *sample = data;
+    if (retire_callback(sample)) return;
     trace_result(sample->trace_id, "discarded");
     ++sample->owner->discarded;
     if (sample->owner->playout) {
@@ -650,8 +677,8 @@ static void discarded(void *data, struct wp_presentation_feedback *proxy)
     drop_deferred(sample->owner, "discard_overlap");
     sample->owner->sync = (M7FlipSync){0};
     if (!sample->owner->log_frames) { finish(sample); return; }
-    printf("[wayland] discarded frame=%" PRIu64 " feedback=%u\n",
-           sample->frame, wl_proxy_get_id((struct wl_proxy *)proxy));
+    printf("[wayland] discarded frame=%" PRIu64 " feedback=%u generation=%" PRIu64 "\n",
+           sample->frame, wl_proxy_get_id((struct wl_proxy *)proxy), sample->generation);
     fflush(stdout);
     finish(sample);
 }
@@ -666,7 +693,7 @@ static void clock_id(void *data, struct wp_presentation *proxy, uint32_t clock)
     struct tracker *tracker = data;
     tracker->clock = clock;
     tracker->clock_known = 1;
-    printf("[wayland] compositor clock=%u\n", clock);
+    printf("[wayland] compositor clock=%u generation=%" PRIu64 "\n", clock, tracker->generation);
 }
 
 static const struct wp_presentation_listener presentation_listener = { clock_id };
@@ -686,6 +713,23 @@ static void global(void *data, struct wl_registry *registry, uint32_t name,
     }
 }
 
+// Snapshot for the fixture. Reading slots does not dispatch the private queue.
+unsigned ml_feedback_pending(struct tracker *tracker, uint64_t frame, uint32_t *id)
+{
+    unsigned count = 0;
+    *id = 0;
+    for (unsigned i = 0; i < MAX_PENDING; ++i) {
+        struct feedback *sample = &tracker->pending[i];
+        if (sample->proxy) {
+            ++count;
+            if (!sample->retired && sample->frame == frame) {
+                *id = wl_proxy_get_id((struct wl_proxy *)sample->proxy);
+            }
+        }
+    }
+    return count;
+}
+
 static void dispose_pending(struct tracker *tracker)
 {
     tracker->visible_id = 0;
@@ -693,8 +737,15 @@ static void dispose_pending(struct tracker *tracker)
     tracker->sync = (M7FlipSync){0};
     for (unsigned i = 0; i < MAX_PENDING; ++i) {
         if (tracker->pending[i].proxy) {
-            trace_result(tracker->pending[i].trace_id, "disposed");
-            ++tracker->disposed;
+            if (!tracker->pending[i].retired) {
+                trace_result(tracker->pending[i].trace_id, "disposed");
+                ++tracker->disposed;
+                if (tracker->log_frames)
+                    printf("[wayland] disposed frame=%" PRIu64 " feedback=%u generation=%" PRIu64 "\n",
+                           tracker->pending[i].frame,
+                           wl_proxy_get_id((struct wl_proxy *)tracker->pending[i].proxy),
+                           tracker->pending[i].generation);
+            }
             finish(&tracker->pending[i]);
         }
     }
@@ -705,6 +756,133 @@ static void suspend_tracker(struct tracker *tracker)
     if (!tracker->suspended) {
         tracker->suspended = 1;
         dispose_pending(tracker);
+    }
+}
+
+// Diagnostic trackers observe SDL renderer dimensions only on the viewer
+// thread. Scheduled Vulkan and X11 trackers retain their own reset semantics.
+int ml_feedback_diagnostic(const struct tracker *t)
+{
+    return t->log_frames && !t->reset_on_suspend && !t->scheduled && !t->x11.policy;
+}
+
+void ml_feedback_suspend(struct tracker *tracker);
+
+void ml_feedback_resize(struct tracker *tracker)
+{
+    if (!ml_feedback_diagnostic(tracker)) {
+        ml_feedback_suspend(tracker);
+        return;
+    }
+    // Initial configure may resize the window before the first clock event.
+    // There is no correlated surface generation to retire until a request.
+    if (!tracker->requested) return;
+    tracker->previous_ns = 0;
+    if (!tracker->suspended) {
+        if (!tracker->settling) {
+            ++tracker->generation;
+            for (unsigned i = 0; i < MAX_PENDING; ++i) {
+                struct feedback *sample = &tracker->pending[i];
+                if (sample->proxy && !sample->retired) {
+                    sample->retired = 1;
+                    ++tracker->disposed;
+                    printf("[wayland] retired frame=%" PRIu64 " feedback=%u generation=%" PRIu64 "\n",
+                           sample->frame, wl_proxy_get_id((struct wl_proxy *)sample->proxy),
+                           sample->generation);
+                }
+            }
+            printf("[wayland] resize generation=%" PRIu64 "; withholding until drawable settles\n",
+                   tracker->generation);
+            fflush(stdout);
+        }
+        // Old proxies still consume their slots until the compositor responds.
+        // Rapid resizes cannot accumulate unbounded server-side objects.
+        tracker->settling = SETTLING_PRESENTS;
+        tracker->submitted_width = 0;
+    }
+}
+
+static int same_surface(struct tracker *tracker, struct wl_display *display,
+                        struct wl_surface *surface)
+{
+    if (display != tracker->display || surface != tracker->surface ||
+        wl_proxy_get_id((struct wl_proxy *)surface) != tracker->surface_id) {
+        suspend_tracker(tracker);
+        printf("[wayland] SDL surface identity changed; further correlation disabled\n");
+        return 0;
+    }
+    return 1;
+}
+
+static void observe_drawable(struct tracker *tracker, int width, int height)
+{
+    if (width != tracker->width || height != tracker->height) {
+        if (tracker->width) {
+            ml_feedback_resize(tracker);
+        }
+        tracker->width = width;
+        tracker->height = height;
+    }
+}
+
+static int observe_window(struct tracker *tracker)
+{
+    if (!ml_feedback_diagnostic(tracker)) return !tracker->suspended;
+    if (tracker->suspended) {
+        return 0;
+    }
+    int error = wl_display_get_error(tracker->display);
+    if (error) {
+        suspend_tracker(tracker);
+        printf("[wayland] display error=%d; further correlation disabled\n", error);
+        fflush(stdout);
+        return 0;
+    }
+    // SDL owns socket reads. Check only terminal readiness, without consuming
+    // data or waiting, before dispatching even already-buffered feedback.
+    struct pollfd connection = { .fd = wl_display_get_fd(tracker->display) };
+    int status = connection.fd >= 0 ? poll(&connection, 1, 0) : -1;
+    if (status < 0 || (connection.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        int probe_error = connection.fd < 0 ? EBADF : (status < 0 ? errno : 0);
+        suspend_tracker(tracker);
+        printf("[wayland] display socket unavailable; revents=0x%x probe_error=%d; further correlation disabled\n",
+               (unsigned)connection.revents, probe_error);
+        fflush(stdout);
+        return 0;
+    }
+    if (!tracker->window) {
+        return 1;
+    }
+    SDL_PropertiesID properties = SDL_GetWindowProperties(tracker->window);
+    if (!same_surface(tracker,
+                      SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, NULL),
+                      SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, NULL)) ||
+        (SDL_GetWindowFlags(tracker->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
+        suspend_tracker(tracker);
+        return 0;
+    }
+    SDL_Renderer *renderer = SDL_GetRenderer(tracker->window);
+    // A Vulkan window has no SDL renderer and observes its own swapchain.
+    if (!renderer) return 1;
+    int width, height;
+    if (!SDL_GetCurrentRenderOutputSize(renderer, &width, &height) || width <= 0 || height <= 0) {
+        suspend_tracker(tracker);
+        return 0;
+    }
+    observe_drawable(tracker, width, height);
+    return 1;
+}
+
+void ml_feedback_after_present(struct tracker *tracker)
+{
+    if (!tracker->settling || !observe_window(tracker)) {
+        return;
+    }
+    if (tracker->submitted_width == tracker->width &&
+        tracker->submitted_height == tracker->height && --tracker->settling == 0) {
+        printf("[wayland] drawable stable generation=%" PRIu64 " width=%d height=%d\n",
+               tracker->generation, tracker->width, tracker->height);
+        fflush(stdout);
     }
 }
 
@@ -721,7 +899,7 @@ static const struct wl_registry_listener registry_listener = { global, global_re
 
 void ml_feedback_poll(struct tracker *tracker)
 {
-    if (tracker->x11.policy) return;
+    if (tracker->x11.policy || !observe_window(tracker)) return;
     if (tracker->deferred.flip) retire_flip(tracker, ml_frame_clock());
     if (wl_display_dispatch_queue_pending(tracker->display, tracker->queue) < 0) {
         suspend_tracker(tracker);
@@ -776,7 +954,6 @@ void ml_feedback_close(struct tracker *tracker)
     if (tracker->timer) wp_commit_timer_v1_destroy(tracker->timer);
     if (tracker->manager) wp_commit_timing_manager_v1_destroy(tracker->manager);
     if (tracker->policy) tracker->api->close(tracker->policy);
-    if (tracker->module) dlclose(tracker->module);
     if (tracker->presentation) {
         wp_presentation_destroy(tracker->presentation);
     }
@@ -803,9 +980,10 @@ void ml_feedback_close(struct tracker *tracker)
                tracker->long_intervals, tracker->period_ns*1.5e-6, tracker->longest_ns*1e-6);
     printf("[wayland] totals requested=%" PRIu64 " presented=%" PRIu64 " discarded=%" PRIu64
            " pending_disposed=%" PRIu64 " capacity_withheld=%" PRIu64 " unavailable_withheld=%" PRIu64
-           " inactive_withheld=%" PRIu64 "\n",
+           " inactive_withheld=%" PRIu64 " resizing_withheld=%" PRIu64 " retired_callbacks=%" PRIu64 "\n",
            tracker->requested, tracker->presented, tracker->discarded, tracker->disposed,
-           tracker->capacity, tracker->unavailable, tracker->inactive);
+           tracker->capacity, tracker->unavailable, tracker->inactive,
+           tracker->resizing_withheld, tracker->retired_callbacks);
     fflush(stdout);
     free(tracker->trials);
     free(tracker);
@@ -821,6 +999,8 @@ static struct tracker *open_tracker(SDL_Window *window, struct wl_display *displ
     tracker->window = window;
     tracker->display = display;
     tracker->surface = surface;
+    tracker->surface_id = wl_proxy_get_id((struct wl_proxy *)surface);
+    tracker->generation = 1;
     tracker->queue = wl_display_create_queue(tracker->display);
     struct wl_display *wrapper = tracker->queue ? wl_proxy_create_wrapper(tracker->display) : NULL;
     if (!wrapper) {
@@ -854,6 +1034,34 @@ struct tracker *ml_feedback_open(void *window, int reset_on_suspend)
     return t;
 }
 
+uint64_t ml_feedback_replacement_source(struct tracker *tracker, void **display)
+{
+    if (!observe_window(tracker) || tracker->settling || !tracker->clock_known || !tracker->presented ||
+        wl_display_get_error(tracker->display)) {
+        return 0;
+    }
+    *display = tracker->display;
+    return tracker->generation;
+}
+
+// Only an explicitly owned replacement on the original SDL display can
+// continue a retired diagnostic tracker. Never transfer queues or proxies.
+struct tracker *ml_feedback_rebind(void *window, void *display, uint64_t generation)
+{
+    if (!display || !generation || generation == UINT64_MAX) return NULL;
+    struct tracker *t = ml_feedback_open(window, 0);
+    if (!t) return NULL;
+    if (t->display != display) {
+        ml_feedback_close(t);
+        return NULL;
+    }
+    t->generation = generation + 1;
+    t->log_frames = 1;
+    printf("[wayland] owned replacement tracker opened generation=%" PRIu64 "\n", t->generation);
+    fflush(stdout);
+    return t;
+}
+
 int ml_feedback_enable_logging(struct tracker *t)
 {
     // Registry discovery is asynchronous. A new Wayland tracker can still
@@ -879,7 +1087,7 @@ void ml_feedback_suspend(struct tracker *tracker)
         tracker->output = 0;
         return;
     }
-    if (tracker->requested && !tracker->suspended) {
+    if ((tracker->requested || ml_feedback_diagnostic(tracker)) && !tracker->suspended) {
         suspend_tracker(tracker);
         printf("[wayland] surface transition; further correlation suspended\n");
     }
@@ -953,8 +1161,23 @@ static void trace_config(struct tracker *t, const char *source, int fps, int hz,
                 t->schedule.reserve);
 }
 
+static void configure_fifo(struct tracker *t, int fps, int hz, const int32_t *vrr)
+{
+    t->flip_tolerance = vrr[4];
+    t->goal_bp = vrr[2];
+    t->history_seconds = vrr[3];
+    // Only legacy helpers require a quarter to four frames. For example
+    // 4 ms at 60 FPS is 240 thousandths, still valid on timed slots.
+    const int legacy = vrr[1] > 4000 ? 4000 : vrr[1] < 250 ? 250 : vrr[1];
+    t->schedule.reserve = m7_whole_reserve(fps, hz, legacy);
+    t->fifo_hold = m7_fifo_hold(fps, hz, legacy);
+    t->fifo_extra = m7_fifo_extra(fps, hz, legacy);
+    t->fifo_limit = m7_fifo_limit(fps, hz, vrr[1]);
+    if (t->fifo_hold) t->fifo_allowance = 1000ULL*vrr[1]/fps;
+}
+
 int ml_feedback_schedule(struct tracker *t, int hz, int fps, int ullm, int pacing,
-                         const int32_t *vrr, const char *path, const M7PacingV1 *table)
+                         const int32_t *vrr, int fixed_budget, void *stack, const M7PacingV1 *table)
 {
     if (!t || !t->window || hz < 20 || hz > 1000) return 0;
     pump_until(t, NULL, ml_frame_clock()+100000, 1);
@@ -965,16 +1188,19 @@ int ml_feedback_schedule(struct tracker *t, int hz, int fps, int ullm, int pacin
     if (SDL_GetWindowFlags(t->window) & SDL_WINDOW_OPENGL)
         t->flush_gpu = (void (*)(void))SDL_GL_GetProcAddress("glFlush");
     int adaptive = vrr[0] && fps < hz;
-    if (path && *path == '/' && (t->module = dlopen(path, RTLD_NOW | RTLD_LOCAL))) {
-        // pacing_loader.c checked and configured it. This module only supplies
-        // the separate deadline and playout exports of the same plugin.
-        if (m7_pacing_compatible(table)) {
-            t->api = table;
-            t->policy = table->open(fps, hz, adaptive, ullm, 1,
-                (pacing ? M7_FIXED_PACING : 0) | (ullm ? M7_FIXED_ONE_PENDING : 0), vrr);
-        }
+    if (stack && m7_pacing_compatible(table)) {
+        t->pacing_stack = stack;
+        t->api = table;
+        t->policy = table->open(fps, hz, adaptive, ullm, 1,
+            (pacing ? M7_FIXED_PACING : 0) | (ullm ? M7_FIXED_ONE_PENDING : 0) |
+            (fixed_budget ? M7_FIXED_BUFFER_TIME : 0), vrr);
     }
     t->adaptive = t->policy && adaptive;
+    // Only the SDK broker can retain a commit's interval across the next
+    // plan. Native pacing providers keep their immediate callback contract.
+    t->last_interval = NULL;
+    if (stack && t->adaptive && m7_pacing_has_intended_interval(t->api))
+        t->last_interval = (uint64_t (*)(Policy *))ml_pacing_lookup(stack, "m7_vrr_last_interval_v1");
     if (t->adaptive) {
         t->hud_tolerance = vrr[4] ? (unsigned)vrr[4] : 500;
         t->smooth_timing = !!vrr[5];
@@ -982,16 +1208,7 @@ int ml_feedback_schedule(struct tracker *t, int hz, int fps, int ullm, int pacin
     if (!t->policy && !ullm) return 0;
     if (t->adaptive && ullm && (SDL_GetWindowFlags(t->window) & SDL_WINDOW_VULKAN) &&
         vrr[4] >= 250 && vrr[4] <= 2000) {
-        t->flip_tolerance = vrr[4];
-        t->goal_bp = vrr[2];
-        t->history_seconds = vrr[3];
-        // Legacy providers only know allowances up to four frames.
-        const int legacy = vrr[1] > 4000 ? 4000 : vrr[1];
-        t->schedule.reserve = m7_whole_reserve(fps, hz, legacy);
-        t->fifo_hold = m7_fifo_hold(fps, hz, legacy);
-        t->fifo_extra = m7_fifo_extra(fps, hz, legacy);
-        t->fifo_limit = m7_fifo_limit(fps, hz, vrr[1]);
-        if (t->fifo_hold) t->fifo_allowance = 1000ULL*vrr[1]/fps;
+        configure_fifo(t, fps, hz, vrr);
         trace_config(t, "wayland", fps, hz, pacing, vrr);
     }
     // Vulkan WSI owns the surface's commit timer (Mesa creates one at
@@ -1301,6 +1518,12 @@ void ml_feedback_commit(struct tracker *t, uint64_t id, uint64_t submit, uint64_
         }
         if (!t->sent.period || t->pending_id != id) t->sync = (M7FlipSync){0};
     }
+    // Resolve at the first matching display or before the next commit,
+    // whichever comes first. Keep older handoffs available for late flips.
+    if (t->last_interval && t->hud_committed) {
+        struct hud_packet *previous = &t->hud_packets[t->hud_committed%HUD_N];
+        previous->intended = t->last_interval(t->policy);
+    }
     struct hud_packet *packet = &t->hud_packets[id%HUD_N];
     *packet = (struct hud_packet){.motion=t->hud_motion,.previous=t->hud_committed,
         .id=id, .receive=t->hud_receive, .target=t->target > submit ? t->target : 0};
@@ -1357,7 +1580,7 @@ void ml_feedback_commit(struct tracker *t, uint64_t id, uint64_t submit, uint64_
     }
     if (t->policy) {
         t->api->commit(t->policy, id, submit, 1, t->latch, t->target > submit ? t->target : submit);
-        if (t->adaptive && m7_pacing_has_intended_interval(t->api))
+        if (t->adaptive && !t->last_interval && m7_pacing_has_intended_interval(t->api))
             packet->intended = t->api->intended_interval(t->policy);
         TRACE_PACE(t, "commit %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64, id, submit, t->target, ready);
     }
@@ -1550,12 +1773,12 @@ void ml_feedback_enable_swaps(struct tracker *t) { t->swap_mode = 1; }
 
 int ml_feedback_core_slots(struct tracker *t)
 {
-    if (!t->module || !t->flip_tolerance || !t->scheduled || !t->adaptive) return 0;
+    if (!t->pacing_stack || !t->flip_tolerance || !t->scheduled || !t->adaptive) return 0;
     // The presentation worker is a transport, not a second VRR planner.
     // Only explicit whole-frame FSR needs projection and recovery slots.
     if (t->swap_mode) {
         if (!t->schedule.reserve) return 0;
-        t->deadline = (M7DeadlineV1)dlsym(t->module, "m7_vrr_deadline_v1");
+        t->deadline = (M7DeadlineV1)ml_pacing_lookup(t->pacing_stack, "m7_vrr_deadline_v1");
         if (!t->deadline) return 0;
     }
     t->worker = 1;
@@ -1565,24 +1788,24 @@ int ml_feedback_core_slots(struct tracker *t)
 
 int ml_feedback_enable_playout(struct tracker *t, int images)
 {
-    if (!t->module || !t->worker || t->requested || images < 3) return 0;
+    if (!t->pacing_stack || !t->worker || t->requested || images < 3) return 0;
     // Current providers supply the same RTP clock for every allowance.
     // Only older providers still need the five-image FIFO fallback.
-    t->playout = (M7PlayoutV1)dlsym(t->module, "m7_vrr_playout_v1");
+    t->playout = (M7PlayoutV1)ml_pacing_lookup(t->pacing_stack, "m7_vrr_playout_v1");
     if (t->swap_mode && t->playout && t->fifo_hold)
-        t->fifo_playout = (M7PlayoutV2)dlsym(t->module, "m7_vrr_playout_v2");
+        t->fifo_playout = (M7PlayoutV2)ml_pacing_lookup(t->pacing_stack, "m7_vrr_playout_v2");
     const int slots = t->fifo_allowance && m7_pacing_has_timed_slot(t->api);
     if (t->playout && (slots || (images >= 5 && (t->fifo_extra || t->fifo_limit)))) {
         if (t->fifo_playout)
-            t->buffered_playout = (M7PlayoutV3)dlsym(t->module, "m7_vrr_playout_v3");
+            t->buffered_playout = (M7PlayoutV3)ml_pacing_lookup(t->pacing_stack, "m7_vrr_playout_v3");
         if (!t->swap_mode || t->buffered_playout)
-            t->adaptive_playout = (M7PlayoutV4)dlsym(t->module, "m7_vrr_playout_v4");
+            t->adaptive_playout = (M7PlayoutV4)ml_pacing_lookup(t->pacing_stack, "m7_vrr_playout_v4");
         if (t->adaptive_playout && (slots || t->fifo_limit))
-            t->predictive_playout = (M7PlayoutV5)dlsym(t->module, "m7_vrr_playout_v5");
+            t->predictive_playout = (M7PlayoutV5)ml_pacing_lookup(t->pacing_stack, "m7_vrr_playout_v5");
         if (t->predictive_playout && !t->trials) {
-            M7PlayoutV6 advance = (M7PlayoutV6)dlsym(t->module, "m7_vrr_playout_v6");
+            M7PlayoutV6 advance = (M7PlayoutV6)ml_pacing_lookup(t->pacing_stack, "m7_vrr_playout_v6");
             if (advance && t->smooth_timing) {
-                M7PlayoutV6 smooth = (M7PlayoutV6)dlsym(t->module, "m7_vrr_playout_v6_smooth");
+                M7PlayoutV6 smooth = (M7PlayoutV6)ml_pacing_lookup(t->pacing_stack, "m7_vrr_playout_v6_smooth");
                 if (smooth) advance = smooth;
                 else {
                     t->smooth_timing = 0;
@@ -1774,10 +1997,17 @@ static void request_frame(struct tracker *tracker, uint64_t frame, int inactive,
         trace_result(serial, "pending");
         return;
     }
-    if (tracker->suspended || inactive) {
+    if (!observe_window(tracker) || inactive) {
         ml_feedback_suspend(tracker);
         trace_result(serial, "inactive");
         ++tracker->inactive;
+        return;
+    }
+    tracker->submitted_width = tracker->width;
+    tracker->submitted_height = tracker->height;
+    if (tracker->settling) {
+        trace_result(serial, "resizing");
+        ++tracker->resizing_withheld;
         return;
     }
     if (!tracker->presentation || !tracker->clock_known) {
@@ -1795,6 +2025,7 @@ static void request_frame(struct tracker *tracker, uint64_t frame, int inactive,
             sample->release = release;
             sample->trace_id = serial;
             sample->frame = frame;
+            sample->generation = tracker->generation;
             sample->output = 0;
             sample->proxy = wp_presentation_feedback(tracker->presentation, tracker->surface);
             if (!sample->proxy) {
@@ -1822,9 +2053,11 @@ static void request_frame(struct tracker *tracker, uint64_t frame, int inactive,
                     tracker->high_water = tracker->outstanding;
             }
             if (!tracker->log_frames) return;
-            printf("[wayland] requested frame=%" PRIu64 " surface=%u feedback=%u\n",
+            printf("[wayland] requested frame=%" PRIu64 " surface=%u feedback=%u generation=%" PRIu64
+                   " width=%d height=%d\n",
                    frame, wl_proxy_get_id((struct wl_proxy *)tracker->surface),
-                   wl_proxy_get_id((struct wl_proxy *)sample->proxy));
+                   wl_proxy_get_id((struct wl_proxy *)sample->proxy), tracker->generation,
+                   tracker->width, tracker->height);
             fflush(stdout);
             return;
         }
@@ -1903,9 +2136,30 @@ void *ml_feedback_open(void *window, int reset_on_suspend)
     (void)window;
     return NULL;
 }
+uint64_t ml_feedback_replacement_source(void *tracker, void **display)
+{
+    (void)tracker;
+    (void)display;
+    return 0;
+}
+unsigned ml_feedback_pending(void *tracker, uint64_t frame, uint32_t *id)
+{
+    (void)tracker;
+    (void)frame;
+    *id = 0;
+    return 0;
+}
+void *ml_feedback_rebind(void *window, void *display, uint64_t generation)
+{
+    (void)window; (void)display; (void)generation;
+    return NULL;
+}
+int ml_feedback_diagnostic(void *tracker) { (void)tracker; return 0; }
+void ml_feedback_resize(void *tracker) { (void)tracker; }
+void ml_feedback_after_present(void *tracker) { (void)tracker; }
 int ml_feedback_enable_logging(void *t) { (void)t; return 0; }
-int ml_feedback_schedule(void *t,int hz,int fps,int ullm,int pacing,const int32_t *vrr,const char *path,const void *table) {
-    (void)t; (void)hz; (void)fps; (void)ullm; (void)pacing; (void)vrr; (void)path; (void)table; return 0;
+int ml_feedback_schedule(void *t,int hz,int fps,int ullm,int pacing,const int32_t *vrr,int fixed_budget,void *stack,const void *table) {
+    (void)t; (void)hz; (void)fps; (void)ullm; (void)pacing; (void)vrr; (void)fixed_budget; (void)stack; (void)table; return 0;
 }
 int ml_feedback_repair_needed(void *t) { (void)t; return 1; }
 void ml_feedback_gpu_service(void *t,uint64_t decode,uint64_t draw,uint64_t projection,uint64_t now) {
@@ -1976,7 +2230,7 @@ void ml_feedback_close(void *tracker) {
 
 // The plugin library belongs to Request and outlives this tracker.
 struct tracker *ml_x11_pacing_open(int hz, int fps, int vsync, int pacing, const int32_t *vrr,
-                                   const M7PacingV1 *table)
+                                   int fixed_budget, const M7PacingV1 *table)
 {
     if (!m7_pacing_compatible(table) || !vrr || fps <= 0 || hz <= 0) return NULL;
     struct tracker *t = calloc(1, sizeof(*t));
@@ -1985,7 +2239,8 @@ struct tracker *ml_x11_pacing_open(int hz, int fps, int vsync, int pacing, const
     x->refresh_us = 1000000 / hz;
     x->adaptive = vrr[0] && fps < hz;
     x->api = table;
-    x->policy = table->open(fps, hz, x->adaptive, 0, vsync, pacing ? M7_FIXED_PACING : 0, vrr);
+    x->policy = table->open(fps, hz, x->adaptive, 0, vsync,
+        (pacing ? M7_FIXED_PACING : 0) | (fixed_budget ? M7_FIXED_BUFFER_TIME : 0), vrr);
     if (!x->policy) {
         free(t);
         return NULL;

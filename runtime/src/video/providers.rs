@@ -1,16 +1,15 @@
 //! Select code and preferences once, then open device-dependent modules on
 //! the viewer thread with the negotiated format. No file access per frame.
 use super::*;
-#[cfg(streaming_media)]
 use crate::plugins::packaged::Slot;
 use crate::plugins::{
     Filter,
-    native::{Factories, Plugins, VideoDraw, VideoFilter, VideoRenderer},
+    native::{Factories, Plugins, VideoFilter, VideoRenderer},
     packaged::Preferences,
 };
 
 #[cfg(streaming_media)]
-use crate::plugins::native::VideoSource;
+use crate::plugins::native::{VideoDraw, VideoSource};
 
 #[derive(Default)]
 pub(crate) struct Providers {
@@ -21,6 +20,11 @@ pub(crate) struct Providers {
     pub(super) draws: Factories<VideoDraw>,
     #[cfg(streaming_media)]
     pub(super) sources: Factories<VideoSource>,
+    #[cfg(target_os = "linux")]
+    pub(super) isolated: Option<(
+        crate::plugins::sandbox::local::Image,
+        crate::plugins::manifest::Config,
+    )>,
     pub(super) post: Vec<Box<dyn PostProcess>>,
     #[cfg(streaming_media)]
     pub(super) pacing: Option<crate::plugins::packaged::Arranged>,
@@ -31,7 +35,11 @@ pub(crate) struct Providers {
 impl Providers {
     pub fn select(prefs: &mut Preferences, selected: Option<Filter>) -> Result<Self> {
         let mut post: Vec<Box<dyn PostProcess>> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut isolated = None;
         match selected {
+            #[cfg(target_os = "linux")]
+            Some(Filter::Native(_, image, config)) => isolated = Some((image, config)),
             Some(Filter::Grayscale) => post.push(Box::new(Grayscale::from_preferences(prefs)?)),
             Some(Filter::Signed(id, lut)) => {
                 println!("[post-process] verified {id}");
@@ -78,9 +86,14 @@ impl Providers {
             }
             .into());
         }
-        let draws = Factories::<VideoDraw>::select(prefs)?;
-        let can_draw = renderer.is_none() && cfg!(streaming_media);
-        if !draws.is_empty() && !can_draw {
+        // A package renderer owns its surfaces. SDL's dummy backend has no
+        // graphics context at all. Inspect only metadata in these cases,
+        // because loading a library already runs its constructors. The
+        // offscreen driver, unlike dummy, can provide an OpenGL context.
+        let can_draw = renderer.is_none()
+            && cfg!(streaming_media)
+            && !(cfg!(sdl_presenter) && std::env::var("SDL_VIDEODRIVER").as_deref() == Ok("dummy"));
+        if !can_draw && !prefs.arrange(Slot::VideoDraw)?.plugins.is_empty() {
             crate::incident::warn(
                 "video.draw.load",
                 "Draw plugins unavailable",
@@ -90,8 +103,14 @@ impl Providers {
         }
         // Nobody else looks at a source.
         #[cfg(streaming_media)]
-        let (draws, sources) = if can_draw && !draws.is_empty() {
-            (draws, Factories::<VideoSource>::select(prefs)?)
+        let draws = if can_draw {
+            Factories::<VideoDraw>::select(prefs)?
+        } else {
+            Default::default()
+        };
+        #[cfg(streaming_media)]
+        let sources = if !draws.is_empty() {
+            Factories::<VideoSource>::select(prefs)?
         } else {
             Default::default()
         };
@@ -103,6 +122,8 @@ impl Providers {
             draws,
             #[cfg(streaming_media)]
             sources,
+            #[cfg(target_os = "linux")]
+            isolated,
             post,
             #[cfg(streaming_media)]
             pacing,
@@ -115,6 +136,26 @@ impl Providers {
         if self.renderer.is_some() && (feedback || oracle) {
             return Err(
                 "Wayland feedback and RGB verification require the linked SDL renderer".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PostProcess for Option<crate::plugins::sandbox::worker::Filter> {
+    fn apply(&mut self, frame: &mut Frame) -> Result<()> {
+        if let Some(worker) = self
+            && let Err(error) = worker.apply(&mut frame.0, frame.1)
+        {
+            // Failed transfers never swap the frame. Stop the worker once
+            // and continue with the original picture for this session.
+            *self = None;
+            crate::incident::warn(
+                "video.filter.worker",
+                "Local filter stopped responding",
+                error,
+                "Continuing playback without the local filter",
             );
         }
         Ok(())
@@ -282,7 +323,13 @@ mod tests {
     use super::*;
     use crate::plugins::packaged::Slot;
 
-    fn build(root: &std::path::Path, name: &str, version: &str, supports: Option<&str>) {
+    fn build(
+        root: &std::path::Path,
+        name: &str,
+        version: &str,
+        supports: Option<&str>,
+        dependencies: bool,
+    ) {
         let mut binding = serde_json::json!({"id":format!("core.video-filter.{name}"), "name":name,
             "version":version, "contract":"video-filter/1"});
         let mut build = std::process::Command::new("cc");
@@ -298,8 +345,17 @@ mod tests {
                 "native/tests/filter_pair.c",
             ])
             .arg(format!("-DLOG=\"{}/log\"", root.display()));
+        if dependencies {
+            binding["source"] = serde_json::json!(format!("https://github.com/example/{name}"));
+            binding["claims"] = serde_json::json!({"video-filter":"stackable"});
+        }
         if let Some(range) = supports {
-            binding["supports"] = serde_json::json!({"core.video-filter.back":range});
+            if dependencies {
+                binding["optionalDependencies"] =
+                    serde_json::json!({"https://github.com/example/back":range});
+            } else {
+                binding["supports"] = serde_json::json!({"core.video-filter.back":range});
+            }
             build.arg("-DFRONT");
         }
         std::fs::write(
@@ -319,6 +375,15 @@ mod tests {
 
     #[test]
     fn only_the_newer_filter_has_to_know_about_the_other() -> Result<()> {
+        exercise_filters(false)
+    }
+
+    #[test]
+    fn stacked_filters_honor_optional_peer_versions_and_fallback() -> Result<()> {
+        exercise_filters(true)
+    }
+
+    fn exercise_filters(dependencies: bool) -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let mode = Mode {
@@ -350,9 +415,9 @@ mod tests {
             || std::mem::take(&mut std::fs::read_to_string(root.join("log")).unwrap_or_default());
 
         // Each works alone.
-        build(root, "back", "1.4.0", None);
+        build(root, "back", "1.4.0", None, dependencies);
         assert_eq!(run(&mut open(&[])?, 5)?, 6);
-        build(root, "front", "1.0.0", Some("^1.2"));
+        build(root, "front", "1.0.0", Some("^1.2"), dependencies);
         std::fs::rename(root.join("video-filter.back.json"), root.join("away"))?;
         assert_eq!(run(&mut open(&[])?, 5)?, 50);
         std::fs::rename(root.join("away"), root.join("video-filter.back.json"))?;
@@ -371,7 +436,7 @@ mod tests {
 
         // An update of the other one that the front was not made for. The user
         // has to pick, and until then neither changes the picture.
-        build(root, "back", "2.0.0", None);
+        build(root, "back", "2.0.0", None, dependencies);
         assert_eq!(run(&mut open(&[])?, 5)?, 5);
         assert_eq!(
             run(&mut open(&[(FILTER, "core.video-filter.back")])?, 5)?,
@@ -384,7 +449,7 @@ mod tests {
 
         // The plugin itself can still say no, such as for a version it knows
         // to be broken. That counts as failing to open.
-        build(root, "back", "1.5.0", None);
+        build(root, "back", "1.5.0", None, dependencies);
         assert_eq!(run(&mut open(&[])?, 5)?, 6);
         Ok(())
     }

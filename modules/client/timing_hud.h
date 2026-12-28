@@ -16,7 +16,7 @@ typedef struct {
   ID3D11BlendState *blend;
   void *source;
   M7HudFormatV1 format;
-  void (*read)(void *,uint64_t,M7StreamStats *,M7CaptureStats *,M7CompactText *,char *,size_t);
+  void (*read)(void *,uint64_t,M7StreamStats *,M7CaptureStats *,M7CompactText *,char *,size_t,const void **);
   const void *(*capture)(void *,uint64_t);
   int (*graph)(const void *,const M7GraphCanvas *);
   // One outstanding observation. Only the presenter touches the device and
@@ -24,7 +24,7 @@ typedef struct {
   HANDLE work, thread;
   volatile LONG state, stopping; // 0 idle, 1 rendering, 2 DIB ready
   struct {
-    M7TimingSnapshot sample; M7CompactText compact; char summary[800]; const void *picture;
+    M7TimingSnapshot sample; M7RemoteStats remote; M7CompactText compact; char summary[800]; const void *picture;
     int flags, hdr, height, width, classic, source_hdr; uint8_t layout[6];
   } job;
   int texture_flags,texture_hdr;
@@ -116,8 +116,8 @@ static M7StreamLines stream_text(TimingHud *h,const M7StreamStats *s,unsigned fp
   char codec[64];
   snprintf(codec,sizeof codec,"%s%s%s",h->codec,h->ten_bit ? (h->job.source_hdr ? " 10-bit HDR" : " 10-bit SDR") : "",h->full_chroma ? " 4:4:4" : "");
   M7StreamLines lines;
-  m7_stream_layout(&lines,s,h->stream_w,h->stream_h,fps,codec,0);
-  if (!m7_hud_present(h->format,s,h->stream_w,h->stream_h,fps,codec,&lines,&h->job.compact)) {
+  m7_stream_layout(&lines,s,&h->job.remote,h->stream_w,h->stream_h,fps,codec,0);
+  if (!m7_hud_present(h->format,s,&h->job.remote,h->stream_w,h->stream_h,fps,codec,&lines,&h->job.compact)) {
     fprintf(stderr,"[stats] Invalid HUD output, using bundled text for this session\n");
     h->format = NULL;
   }
@@ -242,8 +242,13 @@ static void hud_draw(TimingHud *h, const PresentationTiming *t, ID3D11Device *de
     if (flags&2) for (int i=1;i<=5;i++) if(layout[i]==8) graph=1;
     h->job.sample=m7_snapshot(t,now,path,fps,hz,epoch);
     h->job.summary[0]=0; h->job.compact=(M7CompactText){0};
-    if ((flags&2) && h->read) h->read(h->source,now,&h->job.sample.stream,&h->job.sample.capture,&h->job.compact,h->job.summary,sizeof h->job.summary);
-    h->job.picture=graph && h->capture ? h->capture(h->source,now) : NULL;
+    if (flags&2) ml_stats_remote_read(now,&h->job.remote);
+    h->job.picture=NULL;
+    if ((flags&2) && h->read)
+      h->read(h->source,now,&h->job.sample.stream,&h->job.sample.capture,&h->job.compact,
+              h->job.summary,sizeof h->job.summary,graph ? &h->job.picture : NULL);
+    else if (graph && h->capture)
+      h->job.picture=h->capture(h->source,now);
     memcpy(h->job.layout,layout,6); h->job.flags=flags; h->job.hdr=hdr; h->job.source_hdr=h->source_hdr;
     h->updated=now; h->flags=flags; h->hdr=hdr;
     InterlockedExchange(&h->state,1); SetEvent(h->work);

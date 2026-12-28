@@ -13,9 +13,33 @@ static const char *vrr_path, *cushion_path, *addon_path;
 static const int32_t settings[] = {1, 1000, 9950, 120, 500, 1};
 static char error[256];
 
+// Exercise both loader branches without depending on a particular OS sandbox.
+// Worker protocol and process isolation are checked by the integrated backend.
+static int isolated, broker_opens, broker_closes;
+static const M7PacingV1 *broker_table(void) { return vrr; }
+static void *m7_pacing_broker_load(const void *path) {
+  assert(isolated && path);
+  ++broker_opens;
+  return isolated == 1 ? &broker_opens : NULL;
+}
+static void m7_pacing_broker_unload(void *handle) {
+  assert(handle == &broker_opens);
+  ++broker_closes;
+}
+static void *m7_pacing_broker_symbol(void *handle, const char *name) {
+  assert(handle == &broker_opens);
+  if (!strcmp(name, "m7_get_pacing_v1")) return (void *)broker_table;
+  if (!strcmp(name, "m7_vrr_deadline_v1")) return &broker_closes;
+  return NULL;
+}
+
+static const PacingBroker broker = {
+  m7_pacing_broker_load, m7_pacing_broker_symbol, m7_pacing_broker_unload
+};
+
 static PacingStack *load(const char *front, uint32_t next, const char *back, uint32_t back_answers) {
   const PacingLayer layers[] = {{"front", "1.0.0", front, NULL, next, 1}, {"core.vrr", "1.9.7", back, NULL, 0, back_answers}};
-  return ml_pacing_load(layers, 2, error, sizeof(error));
+  return ml_pacing_load_with_broker(layers, 2, error, sizeof(error), NULL, isolated ? &broker : NULL);
 }
 static Policy *start(const M7PacingV1 *api) { return api->open(60, 120, 1, 1, 1, 0, settings); }
 
@@ -124,8 +148,10 @@ int main(int argc, char **argv) {
     *addon = (AddonTest){.refuse_support = k, .refuse_open = !k, .plan = 1};
     s = load(addon_path, 2, vrr_path, 1);
     assert(s && !ml_pacing_off(s) && !ml_pacing_supports_proposals(s));
+    assert(ml_pacing_lookup(s, "m7_get_pacing_v1") == (void *)module_find(other, "m7_get_pacing_v1"));
     compare(s, 0);
     assert(ml_pacing_off(s) == 1 && ml_pacing_supports_proposals(s) && ml_pacing_planner(s) == 1);
+    assert(ml_pacing_lookup(s, "m7_get_pacing_v1") == (void *)module_find(module, "m7_get_pacing_v1"));
     assert(addon->opens == !k && !addon->closes && !addon->resets);
     ml_pacing_free(s);
   }
@@ -147,6 +173,30 @@ int main(int argc, char **argv) {
   *addon = (AddonTest){.plan = 1};
   assert(!load(addon_path, 2, "/nowhere.so", 1) && *error);
   assert(!load(addon_path, 2, vrr_path, 0) && strstr(error, "nobody behind"));
+
+  // In isolated mode the broker is the sole source of both policy and
+  // deadline/VRR extensions. No native image is required by this test.
+  isolated = 1;
+  PacingLayer worker = only;
+  worker.path = "/nowhere.so";
+  s = ml_pacing_load_with_broker(&worker, 1, error, sizeof(error), NULL, &broker);
+  assert(s && !*error && ml_pacing_lookup(s, "m7_vrr_deadline_v1") == &broker_closes);
+  assert(!ml_pacing_lookup(s, "m7_support_v1"));
+  ml_pacing_free(s);
+  assert(broker_opens == 1 && broker_closes == 1);
+  // A missing configuration export cannot leave a disabled table active.
+  const M7SettingV1 config[] = {{"graph_line_width", "2"}, {NULL, NULL}};
+  worker.settings = config;
+  assert(!ml_pacing_load_with_broker(&worker, 1, error, sizeof(error), NULL, &broker) && strstr(error, "settings"));
+  assert(broker_opens == 2 && broker_closes == 2);
+  assert(!load(addon_path, 2, vrr_path, 1) && strstr(error, "no SDK worker"));
+  worker.id = "core.vrr.addon";
+  assert(!ml_pacing_load_with_broker(&worker, 1, error, sizeof(error), NULL, &broker) && strstr(error, "no SDK worker"));
+  assert(broker_opens == 2);
+  // Even with a real library available, failed worker launch stays failed.
+  isolated = 2;
+  assert(!ml_pacing_load_with_broker(&only, 1, error, sizeof(error), NULL, &broker) && strstr(error, "SDK pacing worker"));
+  assert(broker_opens == 3 && broker_closes == 2);
 
   // Left loaded, or the leak check reports what core.vrr's libraries keep.
   puts("pacing stack: core.vrr unchanged behind other plugins, refusals and broken plugins OK");

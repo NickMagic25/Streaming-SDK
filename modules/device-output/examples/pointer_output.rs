@@ -25,3 +25,16 @@ pub unsafe extern "C" fn streaming_pointer_output_v1(
     unsafe { output.write(value) };
     0
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn converter_exports_both_mouse_coordinates() {
+    let request = Request::mouse(321, 123);
+    let mut response = Response::default();
+    // SAFETY: Both records remain valid for the synchronous conversion.
+    let status = unsafe { streaming_pointer_output_v1(&request, &mut response) };
+    assert_eq!(status, 0);
+    let events = response.events();
+    assert_eq!(events.len(), 2);
+    assert_eq!((events[0].value, events[1].value), (321, 123));
+}

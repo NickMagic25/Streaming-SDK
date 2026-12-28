@@ -8,7 +8,7 @@ impl Sink {
     pub(super) fn open(ch: u8) -> Result<(Self, ChildStdin, ChildStdout)> {
         let mut sink = Self(
             Command::new(std::env::current_exe()?)
-                .args(["--local-audio-worker", &ch.to_string()])
+                .args(["--local-audio-worker", &ch.to_string(), "--pcm"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?,

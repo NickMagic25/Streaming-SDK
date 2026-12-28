@@ -5,6 +5,8 @@ use super::drawing::{DrawInputs, Drawing};
 use super::*;
 use crate::desktop::{Panel, provider::Viewport};
 use crate::plugins::native::{VideoDraw, VideoSource};
+use crate::plugins::sdk_worker::{Builtin, decoder as codec, renderer};
+use crate::session::decode_window::SUCCESSOR;
 use std::rc::Rc;
 macro_rules! trace_line {
     ($fmt:literal, $($args:tt)*) => {
@@ -81,6 +83,7 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn m7_display_upload(display: *mut c_void, planes: *const u8, length: usize) -> i32;
+    fn m7_display_can_overlap_decode(display: *const c_void) -> i32;
     fn m7_display_decode(
         display: *mut c_void,
         bytes: *const u8,
@@ -239,9 +242,20 @@ impl Filters {
     }
 }
 
+struct Predecoded {
+    sequence: u32,
+    tags: (u32, u32, u32),
+    start: u64,
+    result: DecodeOutput,
+}
+
 pub(super) struct Display {
     input: Input,
     ptr: NonNull<c_void>,
+    decode_policy: Option<std::cell::RefCell<Builtin>>,
+    render_policy: std::cell::RefCell<layers::RenderPolicy>,
+    early: std::cell::RefCell<Option<(u64, AccessUnit)>>,
+    decoded: std::cell::RefCell<Option<Predecoded>>,
     window: Window,
     sdl: sdl3::Sdl,
 }
@@ -268,29 +282,37 @@ impl Display {
     pub fn open(
         mode: Mode,
         profile: Profile,
+        policy: DecoderPolicy,
         pacing: &wayland_pacing::Request,
         smoothing: bool,
         filters: &Filters,
+        initially_hidden: bool,
     ) -> Result<Rc<Self>> {
         let sdl = open_sdl()?;
         let video = sdl.video()?;
         let presentation = pacing.presentation.unwrap_or_default();
-        let timed = pacing.ullm
-            && pacing.vrr.is_some_and(|v| v.0[0] == 1)
-            && video.current_video_driver() == "wayland";
-        // Keep one swapchain policy for every timed FIFO allowance.
-        // Five images also support older providers. ULLM admits one commit.
-        let timed_images = if !timed {
-            0
-        } else if std::env::var("SOOKI_CORE_SLOTS").as_deref() == Ok("1")
-            && std::env::var("SOOKI_TIMED_FIFO").as_deref() != Ok("0")
-        {
-            5
-        } else {
-            3
-        };
         if !matches!(video.current_video_driver(), "wayland" | "x11") {
             return Err("Vulkan playback requires a native desktop window".into());
+        }
+        // External decoders select their own backend and map their own frames.
+        let decode_policy = if filters.input == Input::Decoder {
+            None
+        } else {
+            Some(Decoder::plan(codec::DIRECT, policy)?.0.into())
+        };
+        let mut render_policy = layers::RenderPolicy::new(SdlRenderer::MODULE.id)?;
+        let wayland = video.current_video_driver() == "wayland";
+        let vrr = pacing.vrr.is_some_and(|v| v.0[0] == 1);
+        let [timed_images] = render_policy.query(&[
+            renderer::VULKAN_IMAGES,
+            wayland.into(),
+            pacing.ullm.into(),
+            vrr.into(),
+            (std::env::var("SOOKI_CORE_SLOTS").as_deref() == Ok("1")).into(),
+            (std::env::var("SOOKI_TIMED_FIFO").as_deref() != Ok("0")).into(),
+        ])?;
+        if timed_images != 0 && !(matches!(timed_images, 3 | 5) && wayland && pacing.ullm && vrr) {
+            return Err("invalid Vulkan swapchain policy".into());
         }
         let title = if profile.0 >= 0x10000 {
             "PyroWave"
@@ -307,6 +329,9 @@ impl Display {
             .high_pixel_density()
             .position_centered()
             .resizable();
+        if initially_hidden {
+            builder.hidden();
+        }
         if presentation.window != WindowMode::Windowed {
             builder.fullscreen();
         }
@@ -325,7 +350,7 @@ impl Display {
                     .luma
                     .as_ref()
                     .map_or(std::ptr::null(), |t| t.as_ptr()),
-                timed_images,
+                timed_images.into(),
                 mode.fps,
                 filters.input,
             )
@@ -333,6 +358,10 @@ impl Display {
         .ok_or_else(|| format!("Vulkan presentation failed: {}", sdl3::get_error()))?;
         Ok(Rc::new(Self {
             input: filters.input,
+            decode_policy,
+            render_policy: render_policy.into(),
+            early: Default::default(),
+            decoded: Default::default(),
             ptr,
             window,
             sdl,
@@ -378,17 +407,28 @@ impl Display {
         let (feedback, scheduled, adaptive) = pacing.tracker(&self.window, mode)?;
         // A provider may reorder, generate or repaint frames. The speculative
         // worker requires exactly one original per packet and no CPU callbacks.
-        let replacements = self.direct()
-            && adaptive
-            && scheduled
-            && repair
-                .as_ref()
-                .is_some_and(smoothing::Smoothing::deadline_swap);
-        let core = self.direct()
-            && adaptive
-            && scheduled
-            && (replacements || repair.is_none())
-            && std::env::var("SOOKI_CORE_SLOTS").as_deref() == Ok("1");
+        let can_swap = repair
+            .as_ref()
+            .is_some_and(smoothing::Smoothing::deadline_swap);
+        let slots = std::env::var("SOOKI_CORE_SLOTS").as_deref() == Ok("1");
+        let [swap_enabled, core_enabled] = self.render_policy.borrow_mut().query(&[
+            renderer::VULKAN_SLOTS,
+            (self.direct() && adaptive).into(),
+            scheduled.into(),
+            repair.is_some().into(),
+            can_swap.into(),
+            slots.into(),
+        ])?;
+        let (replacements, core) = (swap_enabled == 1, core_enabled == 1);
+        if swap_enabled > 1
+            || core_enabled > 1
+            || (core || replacements)
+                && (!self.direct() || !adaptive || !scheduled || feedback.is_none())
+            || replacements && !can_swap
+            || core && (!slots || (repair.is_some() && !replacements))
+        {
+            return Err("unavailable Vulkan handoff policy".into());
+        }
         let swap = replacements
             .then(|| DeadlineSwap::new(VrrSettings::interval_tolerance_us(pacing.vrr), mode.fps));
         if replacements {
@@ -418,16 +458,8 @@ impl Display {
                 "[pacing] Core VRR slots, presentation worker, replacements={replacements}, timed_fifo={playout}"
             );
         }
-        let mut decoder = decoder.unwrap_or_else(|| Decoder {
-            handle: DecoderHandle::Vulkan(self.clone(), None),
-            remaining_vaapi: Default::default(),
-            hardware: true,
-            profile,
-            mode,
-            policy,
-            #[cfg(test)]
-            inject_failure: false,
-        });
+        let mut decoder =
+            decoder.unwrap_or_else(|| Decoder::vulkan(self.clone(), mode, profile, policy));
         let renderer = Presenter {
             drawing,
             mastering: VecDeque::new(),
@@ -469,7 +501,41 @@ impl Display {
         ))
     }
 
-    pub fn decode(&self, unit: &AccessUnit, planes: &mut [u8]) -> Result<DecodeOutput> {
+    pub(super) fn take_predecoded(&self) -> Option<(u64, AccessUnit)> {
+        self.early.take()
+    }
+
+    pub(super) fn frame_tags(&self, unit: &AccessUnit) -> Result<(u32, u32, u32)> {
+        if let Some(picture) = self.decoded.borrow().as_ref() {
+            if picture.sequence != unit.sequence {
+                return Err("unexpected predecoded picture".into());
+            }
+            return Ok(picture.tags);
+        }
+        let policy = self
+            .decode_policy
+            .as_ref()
+            .ok_or("external decoder owns frame metadata")?;
+        Decoder::query_tags(&mut policy.borrow_mut(), unit)
+    }
+
+    pub(super) fn decode(
+        &self,
+        unit: &AccessUnit,
+        planes: &mut [u8],
+        start: &mut u64,
+    ) -> Result<DecodeOutput> {
+        if let Some(picture) = self.decoded.take() {
+            if picture.sequence != unit.sequence {
+                return Err("unexpected predecoded picture".into());
+            }
+            *start = picture.start;
+            return Ok(picture.result);
+        }
+        self.decode_now(unit, planes)
+    }
+
+    fn decode_now(&self, unit: &AccessUnit, planes: &mut [u8]) -> Result<DecodeOutput> {
         // All packet bytes are consumed during this call, without AVPacket staging.
         let status = if self.input == Input::Filter {
             // SAFETY: mapped packets and the negotiated plane slice remain live
@@ -674,6 +740,15 @@ struct Flight {
     minimum: u64,
     target: u64,
     finished: Option<(u64, i32)>,
+    successor: Option<(u32, u64)>,
+}
+
+// Wake the viewer as soon as the previous flip frees the worker. Neither
+// an absent successor nor a slow packet copy may delay this presentation.
+unsafe extern "C" fn overlap_gate(tracker: *mut c_void) -> u64 {
+    let deadline = unsafe { ml_feedback_worker_gate(tracker) };
+    SUCCESSOR.close();
+    deadline
 }
 
 struct QueuedDraw {
@@ -825,15 +900,28 @@ impl Presenter {
                 playout_header,
             )
         };
-        if unsafe {
-            m7_display_enqueue(
-                self.display.ptr.as_ptr(),
-                0,
-                Some(ml_feedback_worker_gate),
-                ptr,
-            )
-        } != 0
+        // Sample the policy before transferring it to the worker. Arm
+        // before enqueue so even an immediately open gate ends the wait.
+        let horizon = if self.playout
+            && self.drawing.is_none()
+            && self.swap.is_none()
+            && self.repair.is_none()
+            && unsafe { m7_display_can_overlap_decode(self.display.ptr.as_ptr()) } != 0
         {
+            unsafe { ml_feedback_queue_horizon(ptr) }
+        } else {
+            0
+        };
+        let gate: unsafe extern "C" fn(*mut c_void) -> u64 = if horizon > 0 {
+            SUCCESSOR.arm();
+            overlap_gate
+        } else {
+            ml_feedback_worker_gate
+        };
+        if unsafe { m7_display_enqueue(self.display.ptr.as_ptr(), 0, Some(gate), ptr) } != 0 {
+            if horizon > 0 {
+                SUCCESSOR.close();
+            }
             return Err(sdl3::get_error().into());
         }
         self.flight = Some(Flight {
@@ -841,8 +929,34 @@ impl Presenter {
             minimum,
             target: 0,
             finished: None,
+            successor: None,
         });
+        let sequence = frame.1.tags[0];
+        if horizon > 0 && !self.try_decode_successor(sequence, horizon)? {
+            self.flight.as_mut().unwrap().successor = Some((sequence, horizon));
+        }
         Ok(())
+    }
+
+    fn try_decode_successor(&self, sequence: u32, horizon: u64) -> Result<bool> {
+        if let Some((epoch, unit)) = crate::session::take_video_successor(sequence, horizon) {
+            // No tracker or graphics work until drain(). The compute slot's
+            // fence protects reuse and the usual draw consumes its semaphore.
+            // Qualify the map before submitting work even on this early path.
+            // Reuse the same worker result when the decoder dequeues the unit.
+            let tags = self.display.frame_tags(&unit)?;
+            let start = unsafe { ml_frame_clock() };
+            let result = self.display.decode_now(&unit, &mut [])?;
+            self.display.decoded.replace(Some(Predecoded {
+                sequence: unit.sequence,
+                tags,
+                start,
+                result,
+            }));
+            self.display.early.replace(Some((epoch, unit)));
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn try_swap(&mut self, window: SwapWindow, trigger: &str) -> Result<()> {
@@ -1007,7 +1121,7 @@ impl Presenter {
         let (pixels, w, h, stride, revision) = self.hud.pixels(self.feedback.as_ref());
         let (graph, count) = self
             .graph
-            .record()
+            .record(&mut self.display.render_policy.borrow_mut())?
             .map_or((std::ptr::null(), -1), |g| (g.as_ptr(), g.len() as i32));
         // HUD and graph remain borrowed only until the per-slot copy returns.
         let display = self.display.ptr.as_ptr();
@@ -1109,6 +1223,19 @@ impl Renderer for Presenter {
     }
     fn overlap_input_with_decode(&self) -> bool {
         self.core || self.swap.is_some()
+    }
+    fn handoff_ready(&mut self) -> Result<bool> {
+        // Input has been serviced. During what would otherwise be a
+        // blocking finish(), take at most one newly assembled original.
+        // Resize, cancellation and teardown drain without starting work.
+        if let Some(flight) = &mut self.flight
+            && flight.finished.is_none()
+            && let Some((sequence, horizon)) = flight.successor.take()
+            && SUCCESSOR.wait(Duration::from_micros(horizon.min(25_000)))
+        {
+            self.try_decode_successor(sequence, horizon)?;
+        }
+        Ok(true)
     }
     fn prepare_handoff(&mut self, frame: &Frame, id: u64, show_stats: bool) -> Result<()> {
         // Queue both GPU stages before polling input. In Core mode also
@@ -2123,6 +2250,8 @@ mod tests {
                     )?);
             }
         }
+        let handoff = std::env::var_os("SOOKI_TEST_CONNECT_MS").is_some();
+        config.hide_until_connected = handoff;
         with_output(false, &signal, &preference, config, |player| {
             if let Some(dir) = std::env::var_os("SOOKI_TEST_TRACE_DIR") {
                 player.start_trace(std::path::Path::new(&dir), "Wayland replay".into());
@@ -2148,6 +2277,12 @@ mod tests {
                     assert!(!player.quit_requested(&signal));
                     thread::sleep(Duration::from_millis(5));
                 }
+            }
+            if handoff {
+                let hidden = sdl3::sys::video::SDL_WINDOW_HIDDEN.0;
+                assert_ne!(player.window.window_flags().0 & hidden, 0);
+                player.reveal();
+                assert_eq!(player.window.window_flags().0 & hidden, 0);
             }
             player.enable_input_overlap();
             let start = Instant::now();

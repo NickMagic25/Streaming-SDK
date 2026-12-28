@@ -8,6 +8,15 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize, de::Error};
 use std::collections::BTreeMap;
 
+pub(super) use vibeshine_sdk::plugins::Mode;
+
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Declaration {
+    Names(Vec<String>),
+    Modes(#[serde(deserialize_with = "super::dependencies::unique")] BTreeMap<String, Mode>),
+}
+
 /// Plugin IDs its author has tested it with, and in which versions. Written as
 /// `{"core.vrr": ">=1.9, <2"}`, or `"*"` for any.
 pub(crate) type Supports = BTreeMap<String, VersionReq>;
@@ -22,6 +31,12 @@ pub(super) fn versions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Support
 #[derive(Clone, Copy)]
 pub(crate) struct Claimant<'a> {
     pub id: &'a str,
+    /// Bindings with explicit operation modes or dependencies opt into
+    /// mutual stacking. A legacy supports edge cannot override them.
+    pub explicit: bool,
+    pub stackable: bool,
+    pub dependencies: &'a [String],
+    pub incompatible: &'a [String],
     pub version: Option<&'a str>,
     pub supports: &'a Supports,
     /// The application's registered default or, absent that, the plain package binding.
@@ -78,6 +93,60 @@ pub(crate) struct Choices {
     pub id: String,
     /// What would run after picking this one, front first.
     pub runs: Vec<String>,
+}
+
+/// Build the host's operation chain from the inside out. Dependencies
+/// precede consumers at initialization. Stable IDs break independent ties.
+/// This continuation does not confer access to a peer's public API.
+fn stack(who: &[Claimant<'_>]) -> Option<Lead> {
+    // An optional dependency may be absent, but a present, incompatible
+    // version must never be offered as the wrapper's continuation.
+    if who.len() > 1
+        && who.iter().any(|c| {
+            !c.stackable
+                || c.incompatible
+                    .iter()
+                    .any(|id| who.iter().any(|peer| id == peer.id))
+        })
+    {
+        return None;
+    }
+    let mut remaining = who.to_vec();
+    let mut tail = None;
+    while !remaining.is_empty() {
+        let last = *remaining
+            .iter()
+            .filter(|c| {
+                !remaining
+                    .iter()
+                    .any(|other| c.dependencies.iter().any(|d| d == other.id))
+            })
+            .min_by_key(|c| c.id)?;
+        remaining.retain(|c| c.id != last.id);
+        tail = Some(Lead {
+            id: last.id.to_owned(),
+            next: tail.into_iter().collect(),
+        });
+    }
+    tail
+}
+
+fn settle_operations(who: &[Claimant<'_>], pick: Option<&str>) -> Settled {
+    if let Some(lead) = stack(who) {
+        return Settled {
+            lead: Some(lead),
+            clash: false,
+        };
+    }
+    let selected = who.iter().find(|c| Some(c.id) == pick);
+    let active = selected.or_else(|| who.iter().find(|c| c.incumbent));
+    Settled {
+        lead: active.map(|c| Lead {
+            id: c.id.into(),
+            next: vec![],
+        }),
+        clash: selected.is_none() && !who.is_empty(),
+    }
 }
 
 struct Graph<'a> {
@@ -182,6 +251,9 @@ impl<'a> Graph<'a> {
 /// The user's pick counts only where declarations leave a question open. A later
 /// plugin that supports the picked one still goes in front of it.
 pub(crate) fn settle(claimants: &[Claimant<'_>], pick: Option<&str>) -> Settled {
+    if claimants.iter().any(|c| c.explicit) {
+        return settle_operations(claimants, pick);
+    }
     let mut g = Graph::new(claimants);
     if let Some(lead) = g.only_lead(&vec![true; g.of.len()]) {
         return Settled {
@@ -265,6 +337,10 @@ mod tests {
             .split(' ')
             .filter(|i| !i.is_empty())
             .map(|id| Claimant {
+                explicit: false,
+                stackable: false,
+                dependencies: &[],
+                incompatible: &[],
                 id,
                 version: Some("1.0.0"),
                 supports: declared.get(id).unwrap_or(&none),
@@ -362,12 +438,20 @@ mod tests {
             show(&settle(
                 &[
                     Claimant {
+                        explicit: false,
+                        stackable: false,
+                        dependencies: &[],
+                        incompatible: &[],
                         id: "a",
                         version,
                         supports: &none,
                         incumbent: true,
                     },
                     Claimant {
+                        explicit: false,
+                        stackable: false,
+                        dependencies: &[],
+                        incompatible: &[],
                         id: "b",
                         version: None,
                         supports: &supports,
@@ -389,6 +473,10 @@ mod tests {
         let a = Supports::from([("a".to_string(), VersionReq::STAR)]);
         let none = Supports::new();
         let c = |id, supports| Claimant {
+            explicit: false,
+            stackable: false,
+            dependencies: &[],
+            incompatible: &[],
             id,
             version: Some("1.0.0"),
             supports,
@@ -403,5 +491,62 @@ mod tests {
         assert_eq!(options, ["b>a", "c>a"]);
         let done = choice("x", &all, Some("c")).unwrap();
         assert!(!done.needed && done.active == ["c", "a"]);
+    }
+    #[test]
+    fn only_mutually_stackable_operations_can_chain() {
+        let a = Claimant {
+            id: "a",
+            explicit: true,
+            version: None,
+            supports: &Supports::new(),
+            stackable: true,
+            dependencies: &[],
+            incompatible: &[],
+            incumbent: true,
+        };
+        let b = Claimant {
+            id: "b",
+            dependencies: &["a".into()],
+            incumbent: false,
+            ..a
+        };
+        let c = Claimant {
+            id: "c",
+            dependencies: &["b".into()],
+            ..b
+        };
+        for list in [
+            [a, b, c],
+            [b, c, a],
+            [c, b, a],
+            [a, c, b],
+            [c, a, b],
+            [b, a, c],
+        ] {
+            assert_eq!(settle(&list, None).lead.unwrap().chain(), ["c", "b", "a"]);
+        }
+        let protected = Claimant {
+            stackable: false,
+            ..a
+        };
+        let result = settle(&[b, protected], None);
+        assert!(result.clash);
+        assert_eq!(result.lead.unwrap().chain(), ["a"]);
+        assert_eq!(
+            settle(&[b, protected], Some("b")).lead.unwrap().chain(),
+            ["b"]
+        );
+        let independent = Claimant {
+            dependencies: &[],
+            ..c
+        };
+        assert_eq!(
+            settle(&[independent, a], None).lead.unwrap().chain(),
+            ["c", "a"]
+        );
+        assert_eq!(
+            settle(&[a, independent], None).lead.unwrap().chain(),
+            ["c", "a"]
+        );
     }
 }

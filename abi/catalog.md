@@ -890,7 +890,7 @@ Verify behavior with the binding and domain tests.
 | `operation.close` | empty | json | Close the active operation and return null | `STREAMING_METHOD_MANAGERS_OPERATION_CLOSE` |
 | `identity` | empty | json | Read viewer id, version and storage paths | `STREAMING_METHOD_MANAGERS_IDENTITY` |
 | `state` | empty | json | Read viewer manager protocol state envelope | `STREAMING_METHOD_MANAGERS_STATE` |
-| `request` | json | json | Send one to four viewer manager command strings and return the protocol envelope | `STREAMING_METHOD_MANAGERS_REQUEST` |
+| `request` | json | json | Send one to five viewer manager command strings and return the protocol envelope | `STREAMING_METHOD_MANAGERS_REQUEST` |
 | `run_command` | json | json | Dispatch a launcher command array to stdout and return whether handled | `STREAMING_METHOD_MANAGERS_RUN_COMMAND` |
 | `run_preflight` | json | json | Dispatch trusted native checks with explicit host approval and return whether handled | `STREAMING_METHOD_MANAGERS_RUN_PREFLIGHT` |
 | `protocol.run` | json | json | Run plugin management arguments with progress and result on stdout and return null | `STREAMING_METHOD_MANAGERS_PROTOCOL_RUN` |

@@ -125,6 +125,12 @@ fn viewer(out: &mut Values<'_>) -> Result<()> {
     );
     values!(
         out,
+        "streaming_plugins::plugins::protocol",
+        streaming_plugins::protocol,
+        MAX_ARGUMENTS
+    );
+    values!(
+        out,
         "streaming_plugins::plugins::repository",
         streaming_plugins::repository,
         OFFICIAL

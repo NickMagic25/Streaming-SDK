@@ -53,6 +53,44 @@ pub enum Mode {
     Install,
 }
 
+/// Stable is the default. Pre-Release opts in to newer preview versions as well.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Channel {
+    #[default]
+    Stable,
+    PreRelease,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredPolicy")]
+struct Policy {
+    mode: Mode,
+    previews: std::collections::BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum StoredPolicy {
+    Legacy(Mode),
+    Current {
+        mode: Mode,
+        previews: std::collections::BTreeSet<String>,
+    },
+}
+
+impl From<StoredPolicy> for Policy {
+    fn from(value: StoredPolicy) -> Self {
+        match value {
+            StoredPolicy::Legacy(mode) => Self {
+                mode,
+                ..Self::default()
+            },
+            StoredPolicy::Current { mode, previews } => Self { mode, previews },
+        }
+    }
+}
+
 /// Manual download and install act on an existing offer or verified cache.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +140,7 @@ pub struct Notices {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageStatus {
+    pub channel: Channel,
     pub id: String,
     pub installed: Option<String>,
     pub available: Option<String>,
@@ -145,6 +184,7 @@ type Fetcher = dyn Fn(HttpsRequest<'_>) -> Result<Vec<u8>, Error> + Send + Sync;
 
 #[derive(Clone)]
 struct Entry {
+    channel: Channel,
     id: String,
     package: Option<Package>,
     installed: Option<String>,
@@ -158,6 +198,7 @@ struct Entry {
 impl Entry {
     fn new(id: &str, source: Result<Option<Package>, Error>) -> Self {
         let mut entry = Self {
+            channel: Channel::Stable,
             id: id.to_string(),
             package: None,
             installed: None,
@@ -187,6 +228,37 @@ impl Entry {
             Err(_) => entry.fail("configuration"),
         }
         entry
+    }
+
+    fn channel_key(&self) -> &str {
+        self.package
+            .as_ref()
+            .and_then(Package::settings_id)
+            .unwrap_or(&self.id)
+    }
+
+    fn apply_policy(&mut self, policy: &Policy) {
+        let channel = if policy.previews.contains(self.channel_key()) {
+            Channel::PreRelease
+        } else {
+            Channel::Stable
+        };
+        if channel != self.channel {
+            self.channel = channel;
+            self.checked = false;
+            if self.package.is_some() && self.installed.is_some() {
+                self.error = None;
+                self.candidate = self
+                    .package
+                    .as_ref()
+                    .and_then(|p| p.downloaded().ok().flatten());
+                self.downloaded = self.candidate.is_some();
+            }
+        }
+        if channel == Channel::Stable && self.candidate.as_ref().is_some_and(Release::is_preview) {
+            self.candidate = None;
+            self.downloaded = false;
+        }
     }
 
     fn fail(&mut self, code: &'static str) {
@@ -240,12 +312,36 @@ impl Entry {
         if check {
             // An offline check may keep a verified local download, but cannot
             // install it automatically or repeat an unverified offer.
-            self.candidate = package.downloaded().ok().flatten();
+            self.candidate = package
+                .downloaded()
+                .ok()
+                .flatten()
+                .filter(|r| self.channel == Channel::PreRelease || !r.is_preview());
             self.downloaded = self.candidate.is_some();
             self.checked = false;
-            let bytes = fetch(fetcher, package, "latest.json", MAX_RELEASE, None)
-                .map_err(|_| "repository")?;
-            let release = package.verify_release(&bytes).map_err(|_| "metadata")?;
+            // The signed version determines eligibility even if a repository
+            // serves a preview under the stable filename.
+            let read = |name, preview| {
+                let Ok(bytes) = fetch(fetcher, package, name, MAX_RELEASE, None) else {
+                    return Ok(None);
+                };
+                let release = package.verify_release(&bytes).map_err(|_| "metadata")?;
+                if release.is_preview() != preview {
+                    return Err("metadata");
+                }
+                Ok(Some(release))
+            };
+            let mut offer = read("latest.json", false)?;
+            if self.channel == Channel::PreRelease
+                && let Some(preview) = read("pre-release.json", true)?
+                && match &offer {
+                    Some(stable) => preview.newer_than(stable).map_err(|_| "metadata")?,
+                    None => true,
+                }
+            {
+                offer = Some(preview);
+            }
+            let release = offer.ok_or("repository")?;
             self.checked = true;
             if !package.newer(&release).map_err(|_| "installed")? {
                 self.candidate = None;
@@ -508,7 +604,7 @@ impl State {
 pub struct PackageUpdates {
     fetcher: Option<Arc<Fetcher>>,
     db: Option<Database>,
-    policy: Arc<ConfigRecord<Mode>>,
+    policy: Arc<ConfigRecord<Policy>>,
     state: Arc<Mutex<State>>,
 }
 
@@ -516,8 +612,14 @@ impl PackageUpdates {
     /// Manage local repositories and cached releases. The supplied host
     /// namespace stores the revisioned policy at `packages/automatic-v1`.
     pub fn new(records: Arc<dyn StateStore>, inventory: Inventory) -> Result<Self, StateError> {
+        let policy = ConfigRecord::<Policy>::new(records, "packages/automatic-v1")?;
+        let mut entries = inventory.entries;
+        let saved = policy.snapshot()?.value;
+        for entry in &mut entries {
+            entry.apply_policy(&saved);
+        }
         let state = State {
-            entries: inventory.entries,
+            entries,
             discovery_failed: inventory.discovery_failed,
             progress: None,
             last_check: None,
@@ -526,7 +628,7 @@ impl PackageUpdates {
         Ok(Self {
             fetcher: None,
             db: None,
-            policy: Arc::new(ConfigRecord::new(records, "packages/automatic-v1")?),
+            policy: Arc::new(policy),
             state: Arc::new(Mutex::new(state)),
         })
     }
@@ -578,6 +680,7 @@ impl PackageUpdates {
             .entries
             .iter()
             .map(|entry| PackageStatus {
+                channel: entry.channel,
                 id: entry.id.clone(),
                 installed: entry.installed.clone(),
                 available: entry
@@ -597,7 +700,7 @@ impl PackageUpdates {
             })
             .collect();
         Ok(Status {
-            mode: policy.value,
+            mode: policy.value.mode,
             revision: policy.revision,
             packages,
             discovery_failed: state.discovery_failed,
@@ -605,7 +708,8 @@ impl PackageUpdates {
             processing: state.progress.as_ref().map(|job| job.id.clone()),
             progress: state.progress.clone(),
             last_check: state.last_check,
-            next_check: (state.enabled() && policy.value != Mode::Off).then_some(state.next_check),
+            next_check: (state.enabled() && policy.value.mode != Mode::Off)
+                .then_some(state.next_check),
         })
     }
 
@@ -619,7 +723,41 @@ impl PackageUpdates {
         if mode != Mode::Off && !state.enabled() {
             return Err(StateError::InvalidValue);
         }
-        self.policy.update(Some(revision), |_| Ok(mode))?;
+        self.policy
+            .update(Some(revision), |p| Ok(Policy { mode, ..p.clone() }))?;
+        state.next_check = now() + FIRST_CHECK;
+        self.snapshot(&state)
+    }
+
+    /// Change only this trusted package. Drop any offer from its old channel.
+    pub fn save_channel(
+        &self,
+        revision: u64,
+        id: &str,
+        channel: Channel,
+    ) -> Result<Status, StateError> {
+        let mut state = self.state.lock().map_err(|_| StateError::Unavailable)?;
+        if state.progress.is_some() {
+            return Err(StateError::Conflict);
+        }
+        let entry = state
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id && e.package.is_some())
+            .ok_or(StateError::InvalidValue)?;
+        let saved = self.policy.update(Some(revision), |p| {
+            let mut next = p.clone();
+            match channel {
+                Channel::Stable => {
+                    next.previews.remove(entry.channel_key());
+                }
+                Channel::PreRelease => {
+                    next.previews.insert(entry.channel_key().to_owned());
+                }
+            }
+            Ok(next)
+        })?;
+        entry.apply_policy(&saved.value);
         state.next_check = now() + FIRST_CHECK;
         self.snapshot(&state)
     }
@@ -663,6 +801,10 @@ impl PackageUpdates {
         manual: Option<(Action, Option<&str>)>,
         time: u64,
     ) -> Result<(), StateError> {
+        let policy = self.policy.snapshot()?.value;
+        for entry in &mut state.entries {
+            entry.apply_policy(&policy);
+        }
         let (action, id, check) = if let Some((action, id)) = manual {
             if state.progress.is_some() {
                 return Err(StateError::Conflict);
@@ -672,7 +814,7 @@ impl PackageUpdates {
             if state.progress.is_some() || !state.enabled() || time < state.next_check {
                 return Ok(());
             }
-            let action = match self.policy.snapshot()?.value {
+            let action = match policy.mode {
                 Mode::Off => return Ok(()),
                 Mode::Check => Action::Check,
                 Mode::Download => Action::Download,

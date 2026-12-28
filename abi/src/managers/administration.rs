@@ -61,10 +61,17 @@ struct Request {
     id: Option<String>,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Policy {
-    revision: u64,
-    mode: Mode,
+#[serde(untagged, deny_unknown_fields)]
+enum Policy {
+    Automatic {
+        revision: u64,
+        mode: Mode,
+    },
+    Channel {
+        revision: u64,
+        id: String,
+        channel: streaming_host_plugins::queue::Channel,
+    },
 }
 
 impl Host {
@@ -117,8 +124,15 @@ fn queue_call(queue: &PackageUpdates, method: &str, input: &[u8]) -> Result<Vec<
             json(queue.request(action, id.as_deref()).map_err(queue_error)?)
         }
         "updates.set_mode" => {
-            let Policy { revision, mode } = parse(input)?;
-            json(queue.save(revision, mode).map_err(queue_error)?)
+            let result = match parse(input)? {
+                Policy::Automatic { revision, mode } => queue.save(revision, mode),
+                Policy::Channel {
+                    revision,
+                    id,
+                    channel,
+                } => queue.save_channel(revision, &id, channel),
+            };
+            json(result.map_err(queue_error)?)
         }
         _ => Err(Error::unsupported()),
     }

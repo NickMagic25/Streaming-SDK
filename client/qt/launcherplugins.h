@@ -1,4 +1,8 @@
 #pragma once
+#include "pluginsandbox.h"
+#include <QDir>
+#include <QUrl>
+#include <QStandardPaths>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -66,9 +70,10 @@ inline bool plugin(const QJsonObject &o) {
       o["id"].toString() == "core" || !fingerprint(o["sha256"].toString()) ||
       !o["settings"].isArray() || !o["config"].isObject())
     return false;
-  for (auto key : {"platforms", "dependencies", "conflicts"})
-    if (!strings(o[QLatin1String(key)]))
-      return false;
+  if (!strings(o["platforms"]) ||
+      (!strings(o["dependencies"]) && !o["dependencies"].isObject()) ||
+      (o.contains("optionalDependencies") && !o["optionalDependencies"].isObject()))
+    return false;
   for (const auto v : o["settings"].toArray()) {
     const auto s = v.toObject();
     if (!fields(s, QJsonValue::String, {"key", "label", "help", "kind"}) ||
@@ -160,13 +165,15 @@ inline bool state(const QJsonObject &s) {
     for (const auto v : s[key].toArray()) {
       const auto row = v.toObject();
       const auto name = row["id"].toString(), repo = row["repo"].toString();
-      if (!plugin(row) || !repos.contains(repo) || installed.contains(name))
+      const bool local = key == "installed" && repo == "local:sandbox" &&
+          row["contract"].toString() == "sandbox/video-filter/1" && name.startsWith("local.video-filter.");
+      if (!plugin(row) || (!local && !repos.contains(repo)) || installed.contains(name))
         return false;
       // An equality token only exists for an admitted package and valid saved
       // config. Absent never means “match this id regardless of revision”.
       const auto revision = row.value("revision");
       const bool verified =
-          key == "installed" && row["packageStatus"].toString() == "verified";
+          key == "installed" && row["packageStatus"].toString() == (local ? "local" : "verified");
       if (!revision.isUndefined() &&
           (!verified || !fingerprint(revision.toString())))
         return false;
@@ -239,6 +246,7 @@ inline bool state(const QJsonObject &s) {
 
 class LauncherPlugins : public QObject {
   Q_OBJECT
+  Q_PROPERTY(bool localFiltersAllowed READ localFiltersAllowed CONSTANT)
   Q_PROPERTY(QVariantList installed READ installed NOTIFY changed)
   Q_PROPERTY(QVariantList available READ available NOTIFY changed)
   Q_PROPERTY(QVariantList repositories READ repositories NOTIFY changed)
@@ -407,18 +415,38 @@ class LauncherPlugins : public QObject {
     p->deleteLater();
     emit changed();
   }
-  static bool arguments(const QString &action, const QVariantList &args,
-                        QStringList &result) {
+  bool arguments(const QString &action, const QVariantList &args,
+                 QStringList &result) const {
+    if (action == "install-native") {
+      if (args.size() != 1 || !localFiltersAllowed()) return false;
+      // Only a name from the private inbox may come from the scene. Never
+      // pass paths supplied by a repository or a plugin to the backend.
+      const auto inbox = localFilters();
+      const auto name = args.first().toString();
+      if (!inbox.value("names").toStringList().contains(name)) return false;
+      const auto stem = inbox.value("path").toString() + "/" + name;
+      const auto suffix = inbox.value("workers").toStringList().contains(name) ? ".worker" : ".so";
+      result << stem + ".json" << stem + suffix;
+      return true;
+    }
     static const QMap<QString, int> arity = {
+        {"install-release", 4},
         {"state", 0},       {"preview", 1},   {"trust", 2},    {"refresh", 1},
         {"remove-repo", 1}, {"install", 2},   {"update", 1},   {"enable", 1},
         {"disable", 1},     {"configure", 2}, {"uninstall", 1},
-        {"save-settings", 3}, {"choose", 2}};
+        {"save-settings", 3}, {"choose", 2}, {"channel", 3}};
     // Check the helper options too. QProcess cannot pass embedded NULs.
     for (const auto &s : std::as_const(result))
       if (s.isEmpty() || s.contains(QChar::Null))
         return false;
-    if (arity.value(action, -1) != args.size())
+    const bool releasePreview = action == "preview" && args.size() == 2;
+    if (!releasePreview && arity.value(action, -1) != args.size())
+      return false;
+    if ((releasePreview || action == "install-release") &&
+        !QStringList{"stable", "prerelease", "zip", "zip-prerelease"}.contains(args.value(1).toString()))
+      return false;
+    if (action == "install-release" && (!PluginWire::fingerprint(args.value(2).toString()) ||
+        !PluginWire::id(args.value(3).toString())))
       return false;
     for (int i = 0; i < args.size(); ++i) {
       const auto &v = args[i];
@@ -440,14 +468,64 @@ class LauncherPlugins : public QObject {
         return false;
       if (config && !QJsonDocument::fromJson(s.toUtf8()).isObject())
         return false;
+      if (action == "channel" && ((i == 0 && !PluginWire::id(s)) ||
+          (i == 2 && s != "stable" && s != "pre-release")))
+        return false;
       if (action == "choose" && i == 1 && !PluginWire::id(s))
         return false;
+      if (i == 0 && (action == "install-release" || action == "preview") &&
+          (args.value(1).toString() == "zip" || args.value(1).toString() == "zip-prerelease")) {
+        const QUrl file(s);
+        if (!file.isLocalFile() || !file.authority().isEmpty() || file.hasQuery() || file.hasFragment())
+          return false;
+        s = file.toLocalFile();
+        if (s.contains(QChar::Null) || !QDir::isAbsolutePath(s) || s.startsWith("//") ||
+            !s.endsWith(".zip", Qt::CaseInsensitive))
+          return false;
+      }
       result << s;
     }
     return true;
   }
 
 public:
+  bool localFiltersAllowed() const {
+#ifdef Q_OS_LINUX
+    return localFilterWorkersReady;
+#else
+    return false;
+#endif
+  }
+  Q_INVOKABLE QVariantMap localFilters() const {
+    if (!localFiltersAllowed()) return {};
+    const auto package = QFileInfo(program).absolutePath();
+    const auto data = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (data.isEmpty()) return {};
+    const bool portable = QFile::exists(package + "/portable.dat");
+    if (!portable && !QDir().mkpath(data)) return {};
+    const auto base = portable ? package + "/data" : data + "/tsuki";
+    const auto dir = base + "/plugins/inbox";
+    // A fresh profile has no plugin directories until the first install.
+    for (const auto &path : {base, base + "/plugins", dir}) {
+      if (QFileInfo(path).isSymLink() || (!QDir(path).exists() &&
+          !QDir().mkdir(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)))
+        return {};
+    }
+    QStringList names, workers;
+    static const QRegularExpression stem("^([A-Za-z0-9][A-Za-z0-9._-]{0,63})\\.(?:so|worker)\\z");
+    for (const auto &file : QDir(dir).entryList({"*.so", "*.worker"}, QDir::Files | QDir::NoSymLinks, QDir::Name)) {
+      const auto match = stem.match(file);
+      if (!match.hasMatch()) continue;
+      const auto name = match.captured(1);
+      const QFileInfo binding(dir + "/" + name + ".json");
+      if (!binding.isFile() || binding.isSymLink()) continue;
+      const bool workerFile = file.endsWith(".worker");
+      if (QFileInfo::exists(dir + "/" + name + (workerFile ? ".so" : ".worker"))) continue;
+      names.append(name);
+      if (workerFile) workers.append(name);
+    }
+    return {{"path", dir}, {"names", names}, {"workers", workers}};
+  }
   explicit LauncherPlugins(QString executable, int timeoutMs = 60000)
       : program(std::move(executable)), deadlineMs(timeoutMs) {
     deadline.setSingleShot(true);

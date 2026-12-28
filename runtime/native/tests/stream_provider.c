@@ -5,6 +5,7 @@
 #else
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "provider_outputs.h"
 #include "stream_provider.h"
 #include "stream_compat.h"
 #include <arpa/inet.h>
@@ -22,7 +23,7 @@ typedef struct {
   uint32_t next;
 } Peer;
 static void mark(const char *what) {
-  FILE *log = fopen(getenv("TEST_LOG"), "a");
+  FILE *log = fixture_append(getenv("TEST_LOG"), "a");
   if (!log)
     abort();
   fprintf(log, "%s %s\n", SLOT, what);

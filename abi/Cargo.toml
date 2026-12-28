@@ -8,7 +8,9 @@ publish = false
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = ["managers"]
+default = ["managers", "multiseat"]
+# Make launch policy optional without pulling the player into host-only builds.
+multiseat = ["streaming-client?/multiseat"]
 client = ["dep:streaming-client", "dep:streaming-plugins"]
 bench = ["client", "streaming-client/bench"]
 bench-metal-direct = ["bench", "streaming-client/bench-metal-direct"]
@@ -93,7 +95,7 @@ portable_session = { package = "vibeshine-portable-session", path = "../host/por
 portable_sdk = { package = "vibeshine-portable", path = "../host/portable" }
 security_sdk = { package = "vibeshine-sdk-security", path = "../host/security" }
 sandbox = { package = "vibeshine-sdk-sandbox", path = "../host/sandbox", features = ["native","security"] }
-streaming-client = { path = "../runtime", optional = true }
+streaming-client = { path = "../runtime", optional = true, default-features = false }
 streaming-host-plugins = { path = "../host-plugins", optional = true }
 streaming-plugins = { path = "../plugins", optional = true }
 vibeshine-encode = { path = "../modules/host/encode", default-features = false, features = ["ffmpeg"], optional = true }

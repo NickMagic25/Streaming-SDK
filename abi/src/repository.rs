@@ -12,6 +12,7 @@ use streaming_plugins::{
 };
 
 mod selection;
+pub(crate) use selection::project;
 #[cfg(test)]
 mod tests;
 mod transaction;

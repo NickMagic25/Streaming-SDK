@@ -2,6 +2,8 @@
 //! the library path. An instance owns its table, module and native context.
 //! Handles stay on one thread. The session adapter alone transfers exclusive
 //! ownership of a negotiated session to its worker, as required by its ABI.
+mod apis;
+pub use apis::{ApiBindings, install_frame_clock};
 pub mod draw;
 pub mod extra;
 pub mod hooks;
@@ -264,32 +266,20 @@ pub(crate) fn sdl2_loaded() -> bool {
 
 struct Library(NonNull<c_void>);
 impl Library {
-    fn load(
-        path: &Path,
-        slot: Slot,
-        id: &str,
-        contract: &str,
-    ) -> Result<(Self, Table, Extensions)> {
+    fn open(path: &Path) -> Result<Self> {
         if !path.is_absolute() {
             return Err("media provider path must be absolute".into());
         }
-        let symbol = c"m7_get_media_v1";
-        let shared = c"m7_get_provider_v1";
-        let supports = c"m7_support_v1";
         #[cfg(unix)]
-        let (lib, get, by_contract, support) = {
+        {
             use std::os::unix::ffi::OsStrExt;
             let name = CString::new(path.as_os_str().as_bytes())?;
             // SAFETY: absolute package filename, valid through dlopen.
             let raw = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            let lib = Self(NonNull::new(raw).ok_or("cannot load media provider")?);
-            let get = unsafe { libc::dlsym(lib.0.as_ptr(), symbol.as_ptr()) };
-            let by_contract = unsafe { libc::dlsym(lib.0.as_ptr(), shared.as_ptr()) };
-            let support = unsafe { libc::dlsym(lib.0.as_ptr(), supports.as_ptr()) };
-            (lib, get, by_contract, support)
-        };
+            Ok(Self(NonNull::new(raw).ok_or("cannot load media provider")?))
+        }
         #[cfg(windows)]
-        let (lib, get, by_contract, support) = {
+        {
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::System::LibraryLoader::*;
             let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -303,17 +293,41 @@ impl Library {
                         | LOAD_LIBRARY_SEARCH_SYSTEM32,
                 )
             };
-            let lib = Self(NonNull::new(raw).ok_or_else(std::io::Error::last_os_error)?);
-            let entry = |name: &CStr| {
-                unsafe { GetProcAddress(raw, name.as_ptr().cast()) }
-                    .map_or(ptr::null_mut(), |f| f as *mut c_void)
-            };
-            let (get, by_contract, support) = (entry(symbol), entry(shared), entry(supports));
-            (lib, get, by_contract, support)
-        };
+            Ok(Self(
+                NonNull::new(raw).ok_or_else(std::io::Error::last_os_error)?,
+            ))
+        }
+    }
+
+    fn symbol(&self, name: &CStr) -> Context {
+        // SAFETY: the handle is live and the name is NUL terminated.
+        #[cfg(unix)]
+        unsafe {
+            libc::dlsym(self.0.as_ptr(), name.as_ptr())
+        }
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                self.0.as_ptr(),
+                name.as_ptr().cast(),
+            )
+        }
+        .map_or(ptr::null_mut(), |f| f as Context)
+    }
+
+    fn load(
+        path: &Path,
+        slot: Slot,
+        id: &str,
+        contract: &str,
+    ) -> Result<(Self, Table, Extensions)> {
+        let lib = Self::open(path)?;
         if sdl2_loaded() {
             return Err(built_for_sdl2(id).into());
         }
+        let get = lib.symbol(c"m7_get_media_v1");
+        let by_contract = lib.symbol(c"m7_get_provider_v1");
+        let support = lib.symbol(c"m7_support_v1");
         if get.is_null() && by_contract.is_null() {
             return Err("missing m7_get_media_v1".into());
         }
@@ -337,15 +351,7 @@ impl Library {
     // Called only after the selected library advertises the extra callback.
     unsafe fn feedback_entry(&self) -> Result<extra::FeedbackFn> {
         unsafe {
-            let name = c"m7_poll_local_feedback_v1";
-            #[cfg(unix)]
-            let entry = libc::dlsym(self.0.as_ptr(), name.as_ptr());
-            #[cfg(windows)]
-            let entry = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-                self.0.as_ptr(),
-                name.as_ptr().cast(),
-            )
-            .ok_or("missing local feedback callback")? as *mut c_void;
+            let entry = self.symbol(c"m7_poll_local_feedback_v1");
             if entry.is_null() {
                 return Err("missing local feedback callback".into());
             }
@@ -444,11 +450,34 @@ impl Drop for Library {
     }
 }
 
+/// Every player-selected provider is checked before any package code runs.
+/// Standalone callers of the original unsafe API continue to own this decision.
+pub type Authorize = fn(Slot, &Provider) -> Result<Dispatch>;
+
+pub struct Dispatch {
+    pub grants: vibeshine_sdk_security::Mediator,
+    pub repair: Option<RepairBroker>,
+}
+
+/// The presenter owns this static device bridge. The isolated policy never
+/// receives a native graphics handle, table pointer, or plugin-library path.
+pub struct RepairBroker {
+    pub table: MediaEntry,
+    pub open: unsafe extern "C" fn(*const c_void, *const Open) -> Context,
+    #[cfg(windows)]
+    pub path: Vec<u16>,
+    #[cfg(not(windows))]
+    pub path: CString,
+}
+
 pub struct Module {
+    grants: Option<vibeshine_sdk_security::Mediator>,
+    repair: Option<RepairBroker>,
     pub slot: Slot,
     pub claims: Vec<String>,
     version: Option<CString>,
     library: Option<Library>,
+    _bindings: ApiBindings,
     pub api: Table,
     pub extensions: Extensions,
     pub id: String,
@@ -456,9 +485,30 @@ pub struct Module {
 }
 
 impl Module {
-    fn load(slot: Slot, provider: Provider) -> Result<Box<Self>> {
+    fn load(slot: Slot, provider: Provider, authorize: Option<Authorize>) -> Result<Box<Self>> {
+        let (grants, repair) = match authorize {
+            Some(check) => {
+                let decision = check(slot, &provider)?;
+                if !decision.grants.allows(slot.interface(), 1, "inspect") {
+                    return Err("permission to inspect this media provider is required".into());
+                }
+                (Some(decision.grants), decision.repair)
+            }
+            None => (None, None),
+        };
         let d = &provider.descriptor;
-        let (library, api, extensions) = if let Some(entry) = provider.entry {
+        let (library, api, extensions) = if let Some(broker) = &repair {
+            if slot != Slot::VideoRepair
+                || provider.entry.is_some()
+                || provider.requires_native_api()
+            {
+                return Err("repair broker cannot use a native provider or API".into());
+            }
+            // SAFETY: the trusted caller supplies a static, host-owned broker table.
+            let (api, extensions) =
+                unsafe { Library::validate(slot, (broker.table)(), ptr::null_mut(), None, None)? };
+            (None, api, extensions)
+        } else if let Some(entry) = provider.entry {
             let Linked::Media { get, feedback } = entry else {
                 return Err("expected a native media entry".into());
             };
@@ -484,9 +534,16 @@ impl Module {
                 format!("incompatible media provider for {} ({})", d.id, d.contract).into(),
             );
         }
+        let bindings = match &library {
+            Some(lib) => ApiBindings::bind(lib, &provider)?,
+            None => ApiBindings::default(),
+        };
         Ok(Box::new(Self {
             slot,
-            claims: provider.claims(false),
+            grants,
+            repair,
+            _bindings: bindings,
+            claims: provider.declared_claims(),
             version: provider.descriptor.version.map(CString::new).transpose()?,
             library,
             api,
@@ -498,6 +555,12 @@ impl Module {
 }
 
 impl Module {
+    pub fn allows(&self, operation: &str) -> bool {
+        self.grants
+            .as_ref()
+            .is_none_or(|g| g.allows(self.slot.interface(), 1, operation))
+    }
+
     /// A desktop mapper can leave it to the host to pass on what it returns as
     /// default. Everywhere else the plugin has to run the ones behind it.
     fn check_support(&self, behind: &[String]) -> Result<()> {
@@ -569,15 +632,24 @@ impl Factory {
 
     /// # Safety
     /// Only load trusted native packages implementing the SDK ABI.
-    pub unsafe fn prepare(
+    pub unsafe fn prepare(slot: Slot, selection: Selection) -> Result<Self> {
+        // SAFETY: caller owns the package and its ABI.
+        unsafe { Self::prepare_with(slot, selection, None) }
+    }
+
+    /// # Safety
+    /// As for [Self::prepare]. Any broker table must be static and conform
+    /// to the repair ABI and its open callback must accept the provided path.
+    pub unsafe fn prepare_with(
         slot: Slot,
         Selection {
             provider,
             config,
             next,
         }: Selection,
+        authorize: Option<Authorize>,
     ) -> Result<Self> {
-        let module = Module::load(slot, provider)?;
+        let module = Module::load(slot, provider, authorize)?;
         module.check_support(&next)?;
         module.check_claims(!next.is_empty())?;
         Ok(Self {
@@ -623,11 +695,22 @@ impl Factory {
 impl Factories {
     /// # Safety
     /// Every selection must come from a trusted package for this contract.
-    pub unsafe fn load(slot: Slot, Arranged { plugins, chain }: Arranged) -> Result<Self> {
+    pub unsafe fn load(slot: Slot, arranged: Arranged) -> Result<Self> {
+        // SAFETY: caller owns the package and its ABI.
+        unsafe { Self::load_with(slot, arranged, None) }
+    }
+
+    /// # Safety
+    /// Every provider must meet [Factory::prepare_with] requirements.
+    pub unsafe fn load_with(
+        slot: Slot,
+        Arranged { plugins, chain }: Arranged,
+        authorize: Option<Authorize>,
+    ) -> Result<Self> {
         let mut list: Vec<Factory> = Vec::new();
         let mut failed = Vec::new();
         for selection in plugins {
-            match unsafe { Factory::prepare(slot, selection) } {
+            match unsafe { Factory::prepare_with(slot, selection, authorize) } {
                 Ok(f) => list.push(f),
                 Err(e) => failed.push(e),
             }
@@ -762,6 +845,13 @@ impl Module {
         behind: &[Supported],
         mut info: OwnerOpen,
     ) -> Result<NonNull<c_void>> {
+        if !self.allows("open")
+            || (!info.base.base.window.is_null() && !self.allows("window"))
+            || (!info.base.device.is_null() && !self.allows("device"))
+            || (!config.is_empty() && !self.allows("settings"))
+        {
+            return Err(format!("{} cannot open with the requested resources", self.id).into());
+        }
         if !behind.is_empty()
             && let Some(support) = self.extensions.support
         {
@@ -775,7 +865,7 @@ impl Module {
         }
         // Never append the application's stream pointer to an external
         // provider's open request, even when it decorates the linked owner.
-        if self.library.is_some() {
+        if self.library.is_some() || self.repair.is_some() {
             info.owner = ptr::null_mut();
         }
         let lends = matches!(
@@ -794,7 +884,13 @@ impl Module {
             // SAFETY: validated entry point, settings and info borrowed for this call only.
             // Derive the pointer from the whole allocation. A provider that
             // borrows the device reads it after the common prefix when size permits it.
-            NonNull::new(unsafe { self.api.open.unwrap()(ptr::addr_of!(info).cast()) })
+            let args = ptr::addr_of!(info).cast();
+            NonNull::new(unsafe {
+                match &self.repair {
+                    Some(broker) => (broker.open)(broker.path.as_ptr().cast(), args),
+                    None => self.api.open.unwrap()(args),
+                }
+            })
         })?
         .ok_or_else(|| format!("{} refused the requested session", self.id))?;
         eprintln!("[provider] opened {} ({})", self.id, self.contract);

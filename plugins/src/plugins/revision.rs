@@ -20,7 +20,7 @@ pub struct ActivePlugin {
 /// Exclude enablement and repo refresh state: neither changes a running route.
 pub(super) fn revision(item: &Installed, effective: &Config) -> Result<String> {
     let mut tuple = serde_json::to_value((
-        "moonlight-7/managed-plugin-revision/1",
+        "tsuki/managed-plugin-revision/1",
         &item.repo,
         &item.key,
         &item.manifest,

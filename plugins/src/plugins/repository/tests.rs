@@ -303,7 +303,7 @@ fn official_material_is_local_and_verifies_against_the_compiled_pin() {
 
 #[test]
 fn an_official_upgrade_retains_only_exact_released_receipts() {
-    let old = official().unwrap(); // real bundled, signed serial 1
+    let old = official().unwrap();
     let next_key = key();
     let mut next_catalog = old.catalog.clone();
     next_catalog.serial = old.catalog.serial + 1;

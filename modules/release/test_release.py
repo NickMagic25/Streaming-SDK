@@ -67,9 +67,9 @@ class Publisher(unittest.TestCase):
         data = self.assets['modules-' + channel]['latest.json']['data']
         return r.catalog(self.pins, channel, data)
 
-    def test_manual_promotion_requires_the_exact_signed_nightly(self):
+    def test_manual_promotion_requires_the_exact_signed_preview(self):
         self.assertEqual(self.run_job('bootstrap')[1], {})
-        original, modules = self.run_job('nightly')
+        original, modules = self.run_job('pre-release')
         self.payload.unlink()
         for bad in ['', '1']:
             with self.assertRaises(ValueError):
@@ -81,52 +81,52 @@ class Publisher(unittest.TestCase):
         self.assertEqual(self.run_job('bootstrap'), (index, promoted))
 
     def test_identical_rebuild_and_new_commit_do_not_publish(self):
-        original = self.run_job('nightly')
+        original = self.run_job('pre-release')
         with patch.object(self, 'upload', side_effect=AssertionError):
-            self.assertEqual(self.run_job('nightly', 5), original)
+            self.assertEqual(self.run_job('pre-release', 5), original)
             self.sha = 'b' * 40
-            self.assertEqual(self.run_job('nightly', 100), original)
-        self.assertEqual(len(self.assets['modules-nightly']), 2)
+            self.assertEqual(self.run_job('pre-release', 100), original)
+        self.assertEqual(len(self.assets['modules-pre-release']), 2)
 
     def test_only_changed_module_advances(self):
         self.pins['modules'].append(dict(id='host.ui', contract='web/1', targets=['any']))
         (self.directory / 'host.ui--any.bin').write_bytes(b'WEB01\nhello')
-        before = self.run_job('nightly')[1]
+        before = self.run_job('pre-release')[1]
         self.run_job('stable', requested=str(self.now))
         self.payload.write_bytes(b'[456]')
         with self.assertRaises(ValueError):
-            self.run_job('nightly', 10)
+            self.run_job('pre-release', 10)
         self.sha = 'b' * 40
-        after = self.run_job('nightly', 10)[1]
+        after = self.run_job('pre-release', 10)[1]
         self.assertEqual(before['host.ui--any'], after['host.ui--any'])
         self.assertNotEqual(before['host.input--any']['version'], after['host.input--any']['version'])
         self.assertEqual(self.run_job('stable', requested=str(self.now + 10))[1], after)
-        self.assertEqual(len(self.assets['modules-nightly']), 4)
+        self.assertEqual(len(self.assets['modules-pre-release']), 4)
         self.sha = 'c' * 40
         self.payload.write_bytes(b'[789]')
-        self.run_job('nightly', 20)
+        self.run_job('pre-release', 20)
         self.sha = 'd' * 40
         self.payload.write_bytes(b'[456]')
-        self.run_job('nightly', 30)
+        self.run_job('pre-release', 30)
         self.assertEqual(self.run_job('stable', requested=str(self.now + 30))[1], after)
 
     def test_missing_artifact(self):
         self.payload.unlink()
         with self.assertRaises(ValueError):
-            self.run_job('nightly')
+            self.run_job('pre-release')
         self.assertFalse(self.releases)
 
     def test_corrupt_payload(self):
-        self.run_job('nightly')
-        self.assets['modules-nightly'][r.digest(b'[123]')]['data'] = b'[456]'
+        self.run_job('pre-release')
+        self.assets['modules-pre-release'][r.digest(b'[123]')]['data'] = b'[456]'
         with self.assertRaises(ValueError):
             self.run_job('stable', requested=str(self.now))
         self.assertNotIn('modules-stable', self.releases)
 
     def test_wrong_key(self):
-        self.keys['nightly'] = self.keys['stable']
+        self.keys['pre-release'] = self.keys['stable']
         with self.assertRaises(InvalidSignature):
-            self.run_job('nightly')
+            self.run_job('pre-release')
         self.assertFalse(self.releases)
 
 

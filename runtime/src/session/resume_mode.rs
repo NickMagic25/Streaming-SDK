@@ -18,12 +18,24 @@ struct Record {
     mode: String,
 }
 
-pub(super) fn path(endpoint: Endpoint) -> Result<PathBuf> {
-    Ok(crate::storage::pairing_root()?.join(format!(
-        "{}_{}.resume.json",
+fn filename(endpoint: Endpoint, key: Option<&str>) -> Result<String> {
+    let suffix = match key {
+        None => String::new(),
+        Some(k) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => {
+            format!(".{k}")
+        }
+        _ => return Err("Invalid resume key".into()),
+    };
+    Ok(format!(
+        "{}_{}{}.resume.json",
         endpoint.0.ip(),
-        endpoint.0.port()
-    )))
+        endpoint.0.port(),
+        suffix
+    ))
+}
+
+pub(super) fn path(endpoint: Endpoint, key: Option<&str>) -> Result<PathBuf> {
+    Ok(crate::storage::pairing_root()?.join(filename(endpoint, key)?))
 }
 
 fn read(path: &Path, host: &str, app: u32) -> Option<Mode> {
@@ -78,6 +90,22 @@ pub(super) fn forget_if_matches(path: &Path, host: &str, app: u32, mode: Mode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seat_resume_hints_remain_distinct_on_the_same_endpoint() {
+        let endpoint = Endpoint::parse("127.0.0.1:47989").unwrap();
+        assert_eq!(
+            filename(endpoint, None).unwrap(),
+            "127.0.0.1_47989.resume.json"
+        );
+        assert_eq!(
+            filename(endpoint, Some("parallel")).unwrap(),
+            "127.0.0.1_47989.parallel.resume.json"
+        );
+        for key in ["", ".", "../console", "seat/1", "seat\\2"] {
+            assert!(filename(endpoint, Some(key)).is_err());
+        }
+    }
+
     #[test]
     fn only_matching_resumes_use_the_accepted_mode() {
         let dir = tempfile::tempdir().unwrap();

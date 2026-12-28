@@ -1,5 +1,6 @@
 // Compiled once per slot by runtime/tests/test-media-providers.py. The only shared
 // state is a fixture log. Any call on another thread fails the test.
+#include "provider_outputs.h"
 #include "repair_provider.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,7 +46,7 @@ static Device *device(void *d) {
 static void report(const char *event, int count, int resets) {
   const char *path = getenv("M7_TEST_REPORT");
   if (!path) return;
-  FILE *f = fopen(path, "a");
+  FILE *f = fixture_append(path, "a");
   if (!f) abort();
   fprintf(f, "%s %s %d %d\n", SLOT, event, count, resets);
   if (fclose(f)) abort();

@@ -5,7 +5,11 @@ fn main() -> streaming_updates::Result<()> {
     let action = std::env::args().nth(1).unwrap_or_default();
     match action.as_str() {
         "list" => streaming_updates::describe(&MODULE),
-        "probe" => {
+        "probe" | "probe-bundled" => {
+            if action == "probe-bundled" && !policy::prepare_bundled() {
+                return Err("native input policy is already active".into());
+            }
+            policy::prepare();
             let motion = policy::controller(Frame {
                 held_ns: 800_000_000,
                 buttons: 0x1000,

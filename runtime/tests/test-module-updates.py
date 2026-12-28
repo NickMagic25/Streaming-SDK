@@ -20,7 +20,7 @@ def provider(tmp, name, slot):
         source = (ROOT/"client/examples/levels.c").read_text().replace("core.video-filter.levels", name)
     file = tmp/(name+".so")
     subprocess.run(["cc", "-x", "c", "-", "-std=c11", "-fPIC", "-pthread", "-shared",
-                    f"-I{ROOT/'client/include'}", f'-DSLOT="{slot}"', "-o", file],
+                    f"-I{ROOT/'client/include'}", f"-I{ROOT/'runtime/native/tests'}", f'-DSLOT="{slot}"', "-o", file],
                    input=source, text=True, check=True)
     return file
 
@@ -35,7 +35,9 @@ def check(tmp, backend, launcher=None):
     subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", key], check=True)
     der = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "der"])
     cfg = tmp/"modules.json"
-    env = dict(os.environ, STREAMING_MODULES=str(cfg), HOME=str(tmp), QT_QPA_PLATFORM="offscreen",
+    # Signed DLL and RCC replacement requires the explicit native profile.
+    env = dict(os.environ, STREAMING_MODULES=str(cfg), M7_CORE_SANDBOX="off",
+               HOME=str(tmp), QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
                XDG_CONFIG_HOME=str(tmp/"cfg"), XDG_DATA_HOME=str(tmp/"data"))
 
     cfg.write_text("{}")
@@ -46,6 +48,8 @@ def check(tmp, backend, launcher=None):
     entries = [line.split() for line in run("modules", "list").splitlines()]
     ids = [row[0] for row in entries]
     assert len(ids) == len(set(ids))
+    if launcher:
+        assert "core.launcher-ui" in ids, "Missing launcher module in the supplied Qt package"
     assert {"client.input", "client.render", "client.audio", "client.decode", "client.redirection"} <= set(ids)
     assert not {"core.sdl-desktop", "core.sdl-gamepad", "core.opus-sdl", "core.stereo-worker"} & set(ids)
     policies = {"client.hud", "client.input-policy", "client.launcher-input"}
@@ -105,7 +109,9 @@ def check(tmp, backend, launcher=None):
             print(run("modules", "update", name).strip())
         if slot == "launcher-ui":
             file.write_bytes(b"broken")
-            subprocess.run([tmp/launcher.name, "--smoke-test"], env=env, timeout=20, check=True)
+            # An isolated smoke test only exercises the built-in display shell.
+            # The native launch must read the signed RCC while the bundled copy is broken.
+            subprocess.run([tmp/launcher.name, "--smoke-test-native"], env=env, timeout=20, check=True)
         elif slot == "host-provider":
             assert name not in run("plugins", "check-media")
             continue
@@ -121,6 +127,9 @@ def check(tmp, backend, launcher=None):
                 assert "core.host-provider.gamestream" in output
                 run("modules", "rollback", "core.host-provider.gamestream")
         run("modules", "rollback", name)
+        if slot == "launcher-ui":
+            lost = subprocess.run([tmp/launcher.name, "--smoke-test-native"], env=env, timeout=20)
+            assert lost.returncode == 1, "The broken bundled launcher must fail after rollback"
         if name == "client.input":
             output = run("plugins", "check-media")
             assert "core.sdl-desktop" not in output and "core.sdl-gamepad" not in output
@@ -129,7 +138,7 @@ def check(tmp, backend, launcher=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", type=Path)
-    parser.add_argument("--launcher", type=Path, help="Optional Qt executable with a launcher binding and --smoke-test")
+    parser.add_argument("--launcher", type=Path, help="Optional Qt executable with a launcher binding and --smoke-test-native")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         check(Path(directory), args.backend, args.launcher)

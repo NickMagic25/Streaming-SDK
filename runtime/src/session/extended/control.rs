@@ -13,6 +13,19 @@ unsafe extern "C" {
     fn ml_net_send(link: *mut c_void, group: u8, mode: u8, data: *const u8, len: usize) -> i32;
     fn ml_clock_probe(now: u64) -> i32;
     fn ml_clock_reply(t0: u64, t1: u64, t2: u64, t3: u64);
+    #[cfg(streaming_media)]
+    fn ml_stats_remote(now: u64, report: *const [u32; 9]);
+}
+/// The host's report about the connection that carries this hosted viewer.
+pub(super) const DELIVERY: u16 = 0x5512;
+/// `M7RemoteStats` in wire order. A later host can append fields.
+#[cfg(any(streaming_media, test))]
+fn delivery_report(body: &[u8]) -> Option<[u32; 9]> {
+    let (words, _) = body.get(..36)?.as_chunks();
+    let mut report: [u32; 9] = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
+    // A loss can name pictures from the previous window.
+    report[2] = report[2].min(report[1]);
+    (report[0] != 0).then_some(report)
 }
 struct Link(NonNull<c_void>);
 impl Drop for Link {
@@ -101,6 +114,7 @@ pub(super) fn run(
     token: u32,
     key: [u8; 16],
     capture: bool,
+    delivery: bool,
     rx: mpsc::Receiver<Vec<Message>>,
     ready: mpsc::SyncSender<()>,
 ) -> Result<()> {
@@ -188,10 +202,7 @@ pub(super) fn run(
                 return Ok(());
             }
             0x10e if !p.is_empty() => {
-                let mut metadata = [0; 26];
-                let len = (p.len() - 1).min(26);
-                metadata[..len].copy_from_slice(&p[1..1 + len]);
-                *HDR.lock().unwrap() = (p[0] != 0).then_some(metadata);
+                HDR.lock().unwrap().update(p);
             }
             0x5511 if capture => {
                 if p.len() == 24 {
@@ -205,6 +216,13 @@ pub(super) fn run(
                     }
                 }
             }
+            DELIVERY if delivery => {
+                #[cfg(streaming_media)]
+                if let Some(report) = delivery_report(p) {
+                    // SAFETY: the collector copies all nine u32 fields before returning.
+                    unsafe { ml_stats_remote(stamp, &report) };
+                }
+            }
             0x10b | 0x5500..=0x5506 | 0x5601 | 0x5602 => input::feedback(kind, p),
             _ => wire::message(kind, p),
         }
@@ -215,6 +233,20 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delivery_reports_accept_later_fields_and_bound_the_losses() {
+        let body = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let report = [1000, 120, 3, 2, 1, 0, 12, 8100, u32::MAX];
+        assert_eq!(delivery_report(&body(&report)), Some(report));
+        let later: Vec<u32> = report.iter().copied().chain([7]).collect();
+        assert_eq!(delivery_report(&body(&later)), Some(report));
+        assert_eq!(delivery_report(&body(&report)[..35]), None);
+        assert_eq!(delivery_report(&body(&[0; 9])), None);
+        let late = delivery_report(&body(&[1000, 2, 3, 0, 0, 0, 0, 0, 0])).unwrap();
+        assert_eq!(late[..3], [1000, 2, 2]);
+    }
     #[test]
     fn accept_reordered_authenticated_messages_once() {
         let key = [7; 16];

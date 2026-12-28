@@ -68,8 +68,8 @@ These methods use the existing manager and storage implementation. The [managers
 
 ```json
 [
-  {"action":"configure","id":"moonlight.shadow-lift","config":{}},
-  {"action":"enable","id":"moonlight.shadow-lift","enabled":true}
+  {"action":"configure","id":"tsuki.shadow-lift","config":{}},
+  {"action":"enable","id":"tsuki.shadow-lift","enabled":true}
 ]
 ```
 

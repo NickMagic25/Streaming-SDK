@@ -87,7 +87,7 @@ def gamestream(Scenario, root):
         _, host_id, _, *identity = original.splitlines()
         fingerprint = sha256(bytes.fromhex(identity[-1])).hexdigest()
         pending = fixture.rename(private / f"127.0.0.1_{ad.server_port}.pending")
-        pending.write_text("\n".join(["moonlight-7-pending-v1", address, host_id,
+        pending.write_text("\n".join(["tsuki-pending-v1", address, host_id,
                                       fingerprint, *identity, ""]))
         plugins = root / "empty"
         plugins.mkdir(mode=0o700)

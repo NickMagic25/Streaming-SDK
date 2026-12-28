@@ -100,7 +100,7 @@ the SDK root, run the following with a fresh output directory.
 project="$PWD/client/qt/launcher_input.pro"
 mkdir launcher-input-build
 (cd launcher-input-build && qmake6 "$project" && make)
-python3 -B client/qt/tests/test-launcher-input.py /absolute/path/to/moonlight-7
+python3 -B client/qt/tests/test-launcher-input.py /absolute/path/to/tsuki
 ```
 
 Use `modules/publish.py` with the resulting `libstreaming_launcher_input.so`,

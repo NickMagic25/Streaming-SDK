@@ -10,7 +10,7 @@ use std::{
 };
 
 static PINS: OnceLock<(Pins, PathBuf)> = OnceLock::new();
-pub(crate) const NAMES: [&str; 2] = ["stable", "nightly"];
+pub(crate) const NAMES: [&str; 2] = ["stable", "pre-release"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

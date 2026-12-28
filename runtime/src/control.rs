@@ -1,3 +1,4 @@
+mod pairing_qr;
 pub(crate) mod routes;
 pub(crate) mod usbip;
 use crate::plugins::client_protocol::Protocol;
@@ -62,7 +63,14 @@ pub(crate) fn is_gamestream_not_found(
         .is_some_and(|s| s.source == "GameStream" && s.code == 404)
 }
 
+pub(crate) fn is_gamestream_busy(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error
+        .downcast_ref::<HostStatus>()
+        .is_some_and(|s| s.source == "GameStream" && s.code == 409)
+}
+
 struct PinPrompt<'a> {
+    qr: Option<pairing_qr::Offer>,
     display: Option<&'a dyn Fn(&str)>,
     pin: String,
     shown: Cell<bool>,
@@ -79,6 +87,9 @@ impl PinPrompt<'_> {
             "Enter PIN {} on the verified host now (this client waits up to 9 minutes).",
             self.pin
         );
+        if let Some(qr) = &self.qr {
+            eprintln!("ui-pair-qr {}", qr.modules);
+        }
     }
 }
 
@@ -169,6 +180,10 @@ impl Endpoint {
     }
 
     pub fn probe(self) -> Result<Server> {
+        self.probe_for_pairing().map(|(server, _)| server)
+    }
+
+    fn probe_for_pairing(self) -> Result<(Server, Option<pairing_qr::Host>)> {
         let xml = request(
             self.0,
             None,
@@ -178,7 +193,9 @@ impl Endpoint {
             TIMEOUT,
             None,
         )?;
-        Server::parse(&xml)
+        let doc = document(&xml)?;
+        let root = doc.root_element();
+        Ok((Server::from_root(root)?, pairing_qr::Host::parse(root)))
     }
 
     fn https(self, port: u16) -> SocketAddr {
@@ -202,6 +219,29 @@ pub struct Server {
     pub legacy_pyrowave: bool,
     pub addresses: [String; 4],
     pub paired: bool,
+}
+
+// Keep the public discovery snapshot independent of authenticated metadata.
+// Only a pinned request can construct a launch snapshot.
+pub(crate) struct LaunchServer {
+    pub server: Server,
+    pub features: Vec<crate::plugins::recommendations::Feature>,
+}
+
+impl LaunchServer {
+    fn new(server: Server, root: Node<'_, '_>) -> Self {
+        Self {
+            server,
+            features: crate::plugins::recommendations::features(root).unwrap_or_default(),
+        }
+    }
+}
+
+impl std::ops::Deref for LaunchServer {
+    type Target = Server;
+    fn deref(&self) -> &Server {
+        &self.server
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -324,6 +364,8 @@ pub struct App {
 }
 
 pub struct Launch {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) local: Option<crate::video::local::Channel>,
     pub fields: Option<Vec<u8>>,
     pub url: String,
     pub key: [u8; 16],
@@ -337,6 +379,8 @@ struct Identity {
 }
 
 pub struct Paired {
+    launcher: bool,
+    status_path: &'static str,
     endpoint: Endpoint,
     host_id: String,
     https_port: u16,
@@ -474,7 +518,7 @@ impl Pending {
         else {
             return Err("invalid pending pairing identity".into());
         };
-        if *version != "moonlight-7-pending-v1"
+        if *version != "tsuki-pending-v1"
             || *address != endpoint.0.to_string()
             || *saved_id != host_id
             || (!fingerprint.is_empty() && *saved_fingerprint != hex::encode(fingerprint))
@@ -518,7 +562,7 @@ impl Pending {
         write_private(path, replace, |file| {
             writeln!(
                 file,
-                "moonlight-7-pending-v1\n{}\n{host_id}\n{}\n{}\n{}\n{}\n{}",
+                "tsuki-pending-v1\n{}\n{host_id}\n{}\n{}\n{}\n{}\n{}",
                 endpoint.0,
                 hex::encode(fingerprint),
                 self.identity.id,
@@ -547,10 +591,61 @@ impl Pending {
 }
 
 impl Paired {
+    // Only the endpoint-bound launcher grant establishes hosted mode.
+    // A normal pairing on the same loopback address is still standalone.
+    pub(crate) fn launch_context(&self) -> moonlight_launch_sdk::LaunchContext {
+        moonlight_launch_sdk::LaunchContext {
+            hosted: self.launcher,
+        }
+    }
+
+    pub(crate) fn hosted_game(&self) -> Option<&str> {
+        (self.launcher && crate::plugins::launch::hosted_status().ok() == Some(self.status_path))
+            .then_some(self.identity.id.as_str())
+    }
+
+    pub(crate) fn with_status(mut self, path: &'static str) -> Self {
+        self.status_path = path;
+        self
+    }
+
     pub fn configured(endpoint: Endpoint) -> Result<bool> {
+        if let Some(grant) = std::env::var_os("AMATERASU_LAUNCH_V1") {
+            return Ok(Self::hosted(endpoint, &grant.to_string_lossy()).is_ok());
+        }
         Ok(profile(endpoint)?.try_exists()?)
     }
+
+    // A launcher identity exists only for this console session. Never load,
+    // overwrite or create a paired-device profile on this path.
+    fn hosted(endpoint: Endpoint, grant: &str) -> Result<Self> {
+        let parts: Vec<_> = grant.split(':').collect();
+        let [port, host, tls, cert, key, pin] = parts.as_slice() else {
+            return Err("missing hosted launch authorization".into());
+        };
+        let https_port: u16 = tls.parse()?;
+        if endpoint.0.ip() != Ipv4Addr::LOCALHOST
+            || endpoint.0.port() != port.parse::<u16>()?
+            || https_port == 0
+        {
+            return Err("hosted launch endpoint mismatch".into());
+        }
+        let id = hex::encode(&hash(MessageDigest::sha256(), &hex::decode(cert)?)?[..8]);
+        Ok(Self {
+            endpoint,
+            launcher: true,
+            status_path: "serverinfo",
+            host_id: String::from_utf8(hex::decode(host)?)?,
+            https_port,
+            identity: decode_identity(&id, cert, key)?,
+            host_cert: X509::from_der(&hex::decode(pin)?)?,
+        })
+    }
+
     pub fn open(endpoint: Endpoint) -> Result<Self> {
+        if let Some(grant) = std::env::var_os("AMATERASU_LAUNCH_V1") {
+            return Self::hosted(endpoint, &grant.to_string_lossy());
+        }
         let path = profile(endpoint)?;
         let data = read_private(&path).map_err(|error| {
             if not_found(error.as_ref()) {
@@ -563,11 +658,13 @@ impl Paired {
         let [version, host_id, port, id, cert, key, host_cert] = values.as_slice() else {
             return Err("invalid pairing profile".into());
         };
-        if *version != "moonlight-7-profile-v1" {
+        if *version != "tsuki-profile-v1" {
             return Err("invalid pairing profile version or client ID".into());
         }
         Ok(Self {
             endpoint,
+            launcher: false,
+            status_path: "serverinfo",
             host_id: host_id.to_string(),
             https_port: port.parse()?,
             identity: decode_identity(id, cert, key)?,
@@ -579,7 +676,7 @@ impl Paired {
         write_private(&path, false, |file| {
             writeln!(
                 file,
-                "moonlight-7-profile-v1\n{}\n{}\n{}\n{}\n{}\n{}",
+                "tsuki-profile-v1\n{}\n{}\n{}\n{}\n{}\n{}",
                 self.host_id,
                 self.https_port,
                 self.identity.id,
@@ -613,6 +710,10 @@ impl Paired {
         self.server_with(None, |server, _| Ok(server))
     }
 
+    pub(crate) fn launch_server(&self) -> Result<LaunchServer> {
+        self.server_with(None, |server, root| Ok(LaunchServer::new(server, root)))
+    }
+
     // Only evaluate declared fields on this paired request, after the host
     // and pairing checks. No discovery response is reused for a later action.
     fn server_with<T>(
@@ -620,7 +721,7 @@ impl Paired {
         cancellation: Option<&Cancellation>,
         read: impl FnOnce(Server, Node<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        let xml = self.secure("serverinfo", "", TIMEOUT, cancellation)?;
+        let xml = self.secure(self.status_path, "", TIMEOUT, cancellation)?;
         let doc = document(&xml)?;
         let root = doc.root_element();
         let server = Server::from_root(root)?;
@@ -630,17 +731,17 @@ impl Paired {
         read(server, root)
     }
 
-    pub fn list_info(&self, protocol: &Protocol) -> Result<(Server, String)> {
+    pub fn list_info(&self, protocol: &Protocol) -> Result<(LaunchServer, String)> {
         self.server_with(None, |mut server, root| {
             server.fields = protocol.server_fields(root);
             if server.app != 0 {
                 server.run = protocol.run_selection(root, &server.id, server.app);
             }
-            Ok((server, protocol.list_query(root)))
+            Ok((LaunchServer::new(server, root), protocol.list_query(root)))
         })
     }
 
-    pub fn preflight(&self, protocol: &mut Protocol, app: u32) -> Result<(Server, String)> {
+    pub fn preflight(&self, protocol: &mut Protocol, app: u32) -> Result<(LaunchServer, String)> {
         self.server_with(None, |mut server, root| {
             server.fields = protocol.server_fields(root);
             if server.app == app {
@@ -648,11 +749,16 @@ impl Paired {
             } else if protocol.invocation().run.is_some() {
                 return Err("selected run is no longer present".into());
             }
-            Ok((server, protocol.list_query(root)))
+            Ok((LaunchServer::new(server, root), protocol.list_query(root)))
         })
     }
 
     pub fn library(&self, details: bool) -> Result<(Server, Vec<App>)> {
+        let (snapshot, apps) = self.launch_library(details)?;
+        Ok((snapshot.server, apps))
+    }
+
+    pub(crate) fn launch_library(&self, details: bool) -> Result<(LaunchServer, Vec<App>)> {
         let protocol = Protocol::select(&mut crate::plugins::preferences())?;
         let (server, query) = self.list_info(&protocol)?;
         let apps = self.apps(&query, details.then_some(&protocol))?;
@@ -750,6 +856,46 @@ impl Paired {
             .collect()
     }
 
+    /// A worker route comes only from the registered provider. Verify both
+    /// the pinned pairing and the selected library on every observation.
+    pub(crate) fn worker_session(&self, expected: &str) -> Result<Option<(u32, String)>> {
+        self.server_with(None, |server, root| {
+            if hex::encode(&server.id) != expected || !server.paired_session_control {
+                return Err("Worker host no longer matches the selected library".into());
+            }
+            if server.activity() != Activity::ReportedApp {
+                return Ok(None);
+            }
+            let generation = field(root, "WorkerGeneration")?;
+            if generation.len() != 32 || !generation.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Invalid worker generation".into());
+            }
+            Ok(Some((server.app, generation.to_owned())))
+        })
+    }
+
+    pub(crate) fn quit_worker(
+        self,
+        route: moonlight_launch_sdk::SessionControl,
+        expected: &str,
+        app: u32,
+        generation: &str,
+    ) -> Result<()> {
+        let worker = self.with_status(route.status);
+        let Some((current, active)) = worker.worker_session(expected)? else {
+            return Err("No worker game is running".into());
+        };
+        if app != current || generation != active {
+            return Err("The selected game has changed. Refresh the library.".into());
+        }
+        let query = format!("pairedSessionApp={app}&workerGeneration={active}");
+        let xml = worker.secure(route.cancel, &query, Duration::from_secs(15), None)?;
+        if field(document(&xml)?.root_element(), "cancel")? != "1" {
+            return Err("The host did not confirm quit".into());
+        }
+        Ok(())
+    }
+
     pub fn quit_session(
         &self,
         expected_host: Option<&str>,
@@ -801,6 +947,7 @@ impl Paired {
         protocol: &Protocol,
         app: u32,
         action: SessionAction,
+        route: Option<crate::plugins::launch::Route>,
         native_query: &str,
         public_fields: &str,
         audio: crate::session::AudioRoute,
@@ -808,6 +955,7 @@ impl Paired {
         hdr: bool,
         mode: crate::video::Mode,
         cancellation: &Cancellation,
+        #[cfg(any(windows, target_os = "linux"))] allow_local: bool,
     ) -> Result<Launch> {
         let key = random()?;
         let id = random::<4>()?;
@@ -829,11 +977,30 @@ impl Paired {
             hdr_mode = u8::from(hdr)
         );
         let (command, result, mut query) = action.request(app, query);
+        let command = route.map_or(command, |r| (r.path)(action.is_resume()));
         if !public_fields.is_empty() {
             query.push('&');
             query.push_str(public_fields);
         }
-        let xml = self.secure(command, &query, Duration::from_secs(15), Some(cancellation))?;
+        #[cfg(any(windows, target_os = "linux"))]
+        let local = if allow_local
+            && self.endpoint.0.ip().is_loopback()
+            && route.is_some_and(|r| r.local_video)
+            && !hdr
+        {
+            crate::video::local::Channel::open(mode, &key)
+        } else {
+            None
+        };
+        #[cfg(any(windows, target_os = "linux"))]
+        if local.is_some() {
+            query.push_str("&localvideo=1");
+        }
+        let timeout = route
+            .filter(|_| !action.is_resume())
+            .and_then(|r| r.launch_timeout)
+            .unwrap_or(Duration::from_secs(15));
+        let xml = self.secure(command, &query, timeout, Some(cancellation))?;
         let doc = document(&xml)?;
         let root = doc.root_element();
         if field(root, result)? != "1" {
@@ -842,6 +1009,8 @@ impl Paired {
         let url = field(root, "sessionUrl0")?;
         validate_session_url(url, self.endpoint)?;
         Ok(Launch {
+            #[cfg(any(windows, target_os = "linux"))]
+            local,
             fields: protocol.completed(root, action.is_resume())?,
             url: url.into(),
             key,
@@ -883,19 +1052,24 @@ pub(super) fn pair_with_prompt(
             "expected the independently verified SHA-256 server certificate fingerprint".into(),
         );
     }
-    pair_inner(endpoint, Some((expected_id, &expected)), display)
+    pair_inner(endpoint, Some((expected_id, &expected)), display, false)
 }
 
 /// Obtain the candidate ID from serverinfo. Only the PIN challenge plus the
 /// signed server proof authenticate the candidate certificate, not the probe.
 pub fn pair_with_host_pin(endpoint: Endpoint, display: Option<&dyn Fn(&str)>) -> Result<()> {
-    pair_inner(endpoint, None, display)
+    pair_inner(endpoint, None, display, false)
+}
+
+pub(crate) fn pair_from_ui(endpoint: Endpoint) -> Result<()> {
+    pair_inner(endpoint, None, None, true)
 }
 
 fn pair_inner(
     endpoint: Endpoint,
     verified: Option<(&str, &[u8])>,
     display: Option<&dyn Fn(&str)>,
+    ui: bool,
 ) -> Result<()> {
     let path = profile(endpoint)?;
     let directory = path.parent().ok_or("invalid profile path")?;
@@ -931,7 +1105,7 @@ fn pair_inner(
         Err(error) => return Err(error.into()),
     }
     let pending_path = path.with_extension("pending");
-    let server = endpoint.probe()?;
+    let (server, pairing_qr) = endpoint.probe_for_pairing()?;
     // An empty expected digest in the private pending record denotes PIN mode;
     // an explicit fingerprint already saved for this host still takes precedence.
     let (expected_id, expected) = verified.unwrap_or((&server.id, &[]));
@@ -961,6 +1135,8 @@ fn pair_inner(
 
     if let Some(cert) = pending.host_cert.as_ref() {
         let recovered = Paired {
+            launcher: false,
+            status_path: "serverinfo",
             endpoint,
             host_id: expected_id.into(),
             https_port: server.https_port,
@@ -977,13 +1153,21 @@ fn pair_inner(
     }
 
     let device = crate::application().id;
+    let qr = pairing_qr.as_ref().filter(|_| ui).and_then(|host| {
+        host.offer(endpoint, &pending.identity.cert)
+            .inspect_err(|_| eprintln!("QR unavailable. Use the PIN on the host."))
+            .ok()
+    });
+    let salt = match &qr {
+        Some(offer) => offer.salt,
+        None => random::<16>()?,
+    };
     let prompt = PinPrompt {
+        qr,
         display,
         pin: format!("{:04}", u32::from_be_bytes(random()?) % 10_000),
         shown: Cell::new(false),
     };
-    let salt = random::<16>()?;
-    let key = sha256(&[&salt, prompt.pin.as_bytes()])?;
     let first = request(
         endpoint.0,
         None,
@@ -997,9 +1181,10 @@ fn pair_inner(
         RequestWait::Pairing(&prompt),
         None,
     )
-    .and_then(|xml| pair_field(&xml, "plaincert"))
     .map_err(pair_request_error)?;
-    let cert = X509::from_pem(&first)?;
+    let cert = X509::from_pem(&pair_field(&first, "plaincert").map_err(pair_request_error)?)?;
+    let approval = pairing_qr::approval(&first, &cert, &prompt)?;
+    let key = sha256(&[&salt, approval])?;
     let expected = &pending.fingerprint;
     if !expected.is_empty() && !memcmp::eq(&cert.digest(MessageDigest::sha256())?, expected) {
         return Err("server certificate does not match the approved fingerprint".into());
@@ -1066,7 +1251,7 @@ fn pair_inner(
     }
 
     // Save the peer certificate for recovery only after the host has proved
-    // both possession of its private key and knowledge of this attempt's PIN.
+    // both possession of its private key and knowledge of the approval secret.
     pending.host_cert = Some(cert.clone());
     pending.save(&pending_path, endpoint, expected_id, expected, true)?;
     let mut signer = Signer::new(MessageDigest::sha256(), &identity.key)?;
@@ -1080,6 +1265,8 @@ fn pair_inner(
     require_pair(&document(&fourth)?)?;
 
     let paired = Paired {
+        launcher: false,
+        status_path: "serverinfo",
         endpoint,
         host_id: expected_id.into(),
         https_port: server.https_port,
@@ -1704,6 +1891,45 @@ mod tests {
     }
 
     #[test]
+    fn hosted_identity_is_bound_to_one_loopback_endpoint_and_host_pin() {
+        let launcher = Identity::new().unwrap();
+        let host = Identity::new().unwrap();
+        let grant = format!(
+            "48089:{}:48084:{}:{}:{}",
+            hex::encode("test-host"),
+            hex::encode(launcher.cert.to_der().unwrap()),
+            hex::encode(launcher.key.private_key_to_pkcs8().unwrap()),
+            hex::encode(host.cert.to_der().unwrap()),
+        );
+        let endpoint = Endpoint::parse("127.0.0.1:48089").unwrap();
+        let local = Paired::hosted(endpoint, &grant).unwrap();
+        assert_eq!(local.host_id, "test-host");
+        assert_eq!(local.https_port, 48084);
+        assert_eq!(
+            local.host_cert.to_der().unwrap(),
+            host.cert.to_der().unwrap()
+        );
+        assert_eq!(
+            local.identity.cert.to_der().unwrap(),
+            launcher.cert.to_der().unwrap()
+        );
+        assert!(local.hosted_game().is_none());
+        assert!(local.launch_context().hosted);
+        #[cfg(feature = "multiseat")]
+        {
+            let mut local = local.with_status(crate::plugins::launch::hosted_status().unwrap());
+            let digest = hash(MessageDigest::sha256(), &launcher.cert.to_der().unwrap()).unwrap();
+            assert_eq!(local.hosted_game().unwrap(), hex::encode(&digest[..8]));
+            local.launcher = false;
+            assert!(!local.launch_context().hosted);
+            assert!(local.hosted_game().is_none());
+        }
+        assert!(Paired::hosted(Endpoint::parse("192.0.2.1:48089").unwrap(), &grant).is_err());
+        assert!(Paired::hosted(Endpoint::parse("127.0.0.1:48090").unwrap(), &grant).is_err());
+        assert!(Paired::hosted(endpoint, "invalid").is_err());
+    }
+
+    #[test]
     fn pending_identity_is_stable_private_and_bound_to_approval() {
         let directory = tempfile::tempdir().unwrap();
         let pending_path = directory.path().join("host.pending");
@@ -1760,6 +1986,8 @@ mod tests {
         // The final profile cannot be overwritten, even if created between checking and saving.
         fs::write(&profile_path, b"existing profile").unwrap();
         let paired = Paired {
+            launcher: false,
+            status_path: "serverinfo",
             endpoint,
             host_id: "test-host".into(),
             https_port: 47984,

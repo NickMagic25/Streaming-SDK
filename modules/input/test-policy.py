@@ -21,7 +21,7 @@ def test(exe, root, player):
     env = dict(os.environ, STREAMING_MODULES=str(cfg))
 
     def run(action):
-        if player is not None and action != "probe":
+        if player is not None and action not in ("probe", "probe-bundled"):
             cmd = [player, "modules", action]
             if action != "list":
                 cmd.append("client.input-policy")
@@ -61,6 +61,11 @@ def test(exe, root, player):
                            button=4, wheel=8, rumble=[21, 41], duration_ms=200, stop=[0, 0],
                            waveform=[2, 0, 3, 0, 5, 0, 0, 0, 0, 0, 0, 0])
 
+    # The isolated player pins its bundled policy before starting its devices.
+    # A valid signed native replacement remains available for the next process.
+    assert json.loads(run("probe-bundled")) == baseline
+    assert sample() == changed
+
     subprocess.run([*build, "-DSHORT_TABLE"], check=True)
     publish(feed, key, lib, name, abi, target, "0.1.3")
     run("update")
@@ -71,7 +76,7 @@ def test(exe, root, player):
     for file in selected.glob("*.so"):
         file.write_bytes(b"broken")
     assert sample() == baseline
-    print("Signed input policy selection, ABI fallback, rollback and digest rejection passed")
+    print("Signed input policy selection, isolated mode, ABI fallback, rollback and digest rejection passed")
 
 
 if __name__ == "__main__":

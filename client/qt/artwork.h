@@ -29,6 +29,8 @@ class Artwork : public QObject {
   QHash<QString, QString> revisions;
   QProcess *active = nullptr;
   QString host, identity, directory;
+  QString serviceEndpoint;
+  QByteArray serviceGrant;
   int budget = 0;
 
   static QString cacheLocation() {
@@ -46,6 +48,10 @@ class Artwork : public QObject {
   }
 
 public:
+  void configureService(const QString &endpoint, const QByteArray &grant) {
+    serviceEndpoint = endpoint;
+    serviceGrant = grant;
+  }
   explicit Artwork(QString program, QString root = cacheLocation())
       : executable(std::move(program)), cacheRoot(std::move(root)) {}
 
@@ -149,6 +155,11 @@ private:
     connect(process, &QProcess::errorOccurred, this, [finish](auto error) {
       if (error == QProcess::FailedToStart) finish(false);
     });
+    if (!serviceGrant.isEmpty() && host == serviceEndpoint) {
+      auto env = QProcessEnvironment::systemEnvironment();
+      env.insert("AMATERASU_LAUNCH_V1", QString::fromLatin1(serviceGrant));
+      process->setProcessEnvironment(env);
+    }
     process->start(executable, {"ui-cover-v2", host, id, identity});
     QTimer::singleShot(10000, process, [process] {
       if (process->state() != QProcess::NotRunning) process->kill();

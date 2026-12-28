@@ -60,7 +60,7 @@ fn registration_and_inventory() {
     fs::create_dir(dir.join("active")).unwrap();
     let config = json(json!({"package_root": dir})).unwrap();
     let mut endpoint = open(&config, None).unwrap();
-    let channels = json!({"repository":"Test/Package","keys":{"stable":"a".repeat(64),"nightly":"c".repeat(64)},
+    let channels = json!({"repository":"Test/Package","keys":{"stable":"a".repeat(64),"pre-release":"c".repeat(64)},
          "modules":[{"id":"test","contract":"app/1","targets":[sdk::TARGET]}]});
     let (method, registration) = if mode == "client" {
         if !cfg!(feature = "viewer-managers") {

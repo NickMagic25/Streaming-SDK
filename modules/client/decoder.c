@@ -284,7 +284,7 @@ Decoder *ml_decoder_open(const char *vaapi_path, int system_hardware, int fmt,
     decoder->decode_planes = m7_pyro_decode_planes;
     decoder->pyro = m7_pyro_open_v2(fmt, width, height);
 #else
-    decoder->dll = LoadLibraryExW(L"moonlight7-pyro.dll", NULL,
+    decoder->dll = LoadLibraryExW(L"tsuki-pyro.dll", NULL,
                                   LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
                                       LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (decoder->dll) {

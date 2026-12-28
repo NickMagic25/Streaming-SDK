@@ -27,7 +27,7 @@ fn real_signed_library_and_session() -> Result<()> {
     let config = json(
         object!({"id":"test.repository","version":"1.0.0","private_data":dir.path(),"bundled_plugins":dir.path()}),
     )?;
-    const FILTER: &str = "moonlight.shadow-lift";
+    const FILTER: &str = "tsuki.shadow-lift";
     let mut ep = open(&config, None)?;
     let e = &mut *ep;
     assert!(call(e, "store.verify", object!(FILTER)).is_err());
@@ -128,7 +128,7 @@ fn verify_current_signature_without_activation() -> Result<()> {
     let e = &mut *ep;
     let source = call(e, "source.official", Value::Null)?;
     assert_eq!(e.call("source.public_key", &json(source)?)?.len(), 32);
-    let id = "moonlight.shadow-lift";
+    let id = "tsuki.shadow-lift";
     let raw = call(
         e,
         "artifact.bytes",
@@ -160,7 +160,7 @@ fn failed_callback_transaction_is_atomic_and_retriable() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir()?;
     let count = AtomicUsize::new(0);
-    let id = "moonlight.shadow-lift";
+    let id = "tsuki.shadow-lift";
     let peer = Peer::new(move |method, input| {
         assert_eq!(method, "repository.change");
         let state: Value = parse(input)?;
@@ -194,7 +194,7 @@ fn failed_callback_transaction_is_atomic_and_retriable() -> Result<()> {
 #[test]
 fn atomic_install_and_enable() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let id = "moonlight.shadow-lift";
+    let id = "tsuki.shadow-lift";
     let peer = Peer::new(move |_, _| {
         json(object!([
             {"action":"install","address":repository::OFFICIAL,"id":id},

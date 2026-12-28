@@ -442,7 +442,12 @@ impl<S: Source, T: Sink> Route<S, T> {
     ) {
         let ok = match state {
             Some(mut p) => {
-                if !self.live {
+                // A DualSense may replace the handheld after player one
+                // was announced, or its touch surface may appear later.
+                let late_touch = touchpad
+                    && (self.announced_surfaces == 0
+                        || (family == Family::PlayStation && !self.touchpad_click_announced));
+                if !self.live || late_touch {
                     // A mapped click can exist without finger tracking. Steam's
                     // two touch surfaces do not imply a Sony touchpad button.
                     if feedback.buttons == 0 {
@@ -455,6 +460,7 @@ impl<S: Source, T: Sink> Route<S, T> {
                         self.warn();
                         return;
                     }
+                    self.last = None;
                     self.live = true;
                     self.announced_surfaces = if touchpad {
                         1 + u8::from(feedback.caps & DUAL_TOUCHPAD != 0)
@@ -658,11 +664,48 @@ mod session_pads {
     #[cfg(windows)]
     const XINPUT_SLOTS: usize = 4;
     #[cfg(windows)]
-    struct XInput;
+    #[derive(Default)]
+    struct XInput {
+        mask: u32,
+        primary: usize,
+    }
     #[cfg(windows)]
     crate::plugins::builtin!(XInput, "xinput", "XInput fallback", "controller-source/1");
     #[cfg(windows)]
     pub(crate) const XINPUT_MODULE: crate::plugins::Descriptor = XInput::MODULE;
+    #[cfg(windows)]
+    impl XInput {
+        fn read(&mut self) -> Result<(Sample, Option<&'static str>)> {
+            let mut pads = [Pad::default(); XINPUT_SLOTS];
+            // SAFETY: exactly one writable Pad per XInput slot.
+            let mask = unsafe { ml_pad_read(pads.as_mut_ptr()) };
+            if mask == 0 {
+                self.mask = 0;
+                return Ok((Sample::default(), None));
+            }
+            if mask != self.mask {
+                let mut request = b"xinput/1".to_vec();
+                request.push(mask.try_into()?);
+                let reply = crate::plugins::sdk_worker::Builtin::new(Self::MODULE.id)?
+                    .request(&request, 1)?;
+                let [index] = reply.as_slice() else {
+                    return Err("invalid XInput worker response".into());
+                };
+                if usize::from(*index) >= XINPUT_SLOTS || mask & (1 << *index) == 0 {
+                    return Err("XInput worker selected an unavailable slot".into());
+                }
+                self.primary = usize::from(*index);
+                self.mask = mask;
+            }
+            let mut sample = Sample::default();
+            for (i, pad) in pads.into_iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    sample.add(pad, Family::Xbox, i == self.primary);
+                }
+            }
+            Ok((sample, Some("XInput")))
+        }
+    }
     crate::plugins::builtin!(
         sdl::Pads,
         "sdl-gamepad",
@@ -682,6 +725,8 @@ mod session_pads {
     }
     pub struct LocalPads {
         attributes: Option<AttributeSize>,
+        #[cfg(windows)]
+        xinput: XInput,
         devices: Devices,
         background: bool,
         focused: bool,
@@ -718,6 +763,8 @@ mod session_pads {
                 ),
             };
             Ok(Self {
+                #[cfg(windows)]
+                xinput: XInput::default(),
                 devices,
                 attributes,
                 background,
@@ -739,7 +786,11 @@ mod session_pads {
                         Some("synthetic haptics controller"),
                     ));
                 }
-                Devices::Local(mapped) => mapped.as_mut().map(sdl::Pads::read).unwrap_or_default(),
+                Devices::Local(mapped) => mapped
+                    .as_mut()
+                    .map(sdl::Pads::read)
+                    .transpose()?
+                    .unwrap_or_default(),
                 Devices::Package(source) => {
                     let mut devices = [Controller::default(); 16];
                     let n = source.controllers(&mut devices)?;
@@ -852,16 +903,7 @@ mod session_pads {
             if result.1.is_none() {
                 // Don't read both backends when SDL has mapped pads: they may
                 // describe the same controller. XInput is a compatibility fallback.
-                let mut sample = result.0;
-                let mut pads = [Pad::default(); XINPUT_SLOTS];
-                // SAFETY: exactly one writable Pad per XInput slot.
-                let connected = unsafe { ml_pad_read(pads.as_mut_ptr()) };
-                for (i, pad) in pads.into_iter().enumerate() {
-                    if connected & (1 << i) != 0 {
-                        sample.add(pad, Family::Xbox, false);
-                    }
-                }
-                return Ok((sample, (connected != 0).then_some("XInput")));
+                return self.xinput.read();
             }
             Ok(result)
         }
@@ -1131,6 +1173,9 @@ mod session_pads {
             }
             self.feed.publish(sample);
             Ok(())
+        }
+        pub fn feedback_ready(&self) -> bool {
+            !matches!(&self.pads.devices, Devices::Local(Some(pads)) if pads.updating())
         }
         pub fn local_feedback(
             &mut self,
@@ -1483,6 +1528,60 @@ mod tests {
         assert_eq!(route.sink.events, [(0, Touch::Down(contact))]);
         assert!(route.sink.second.is_empty());
         assert_eq!(route.sink.reports.last().unwrap().0.buttons, 0x1000);
+    }
+
+    #[test]
+    fn dualsense_replaces_a_steam_pad_with_touch_but_no_click() {
+        let mut sample = Sample {
+            primary: Some(Pad::default()),
+            family: Family::Steam,
+            touchpad: Some(Touchpad {
+                device: 1,
+                fingers: [None, None],
+            }),
+            forward: true,
+            ..Default::default()
+        };
+        let feed = PadFeed::new(sample);
+        let mut route = Route::new(feed.clone(), TouchRecorder::default());
+        route.poll();
+        sample.family = Family::PlayStation;
+        sample.touchpad.as_mut().unwrap().device = 2;
+        sample.primary.as_mut().unwrap().buttons = TOUCHPAD_CLICK;
+        feed.publish(sample);
+        route.poll();
+        route.poll();
+        assert_eq!(
+            route.sink.arrival,
+            [(Family::Steam, true), (Family::PlayStation, true)]
+        );
+        assert_eq!(route.sink.reports.last().unwrap().0.buttons, TOUCHPAD_CLICK);
+    }
+
+    #[test]
+    fn late_touchpad_announces_before_first_click() {
+        let mut sample = Sample {
+            primary: Some(Pad::default()),
+            family: Family::PlayStation,
+            forward: true,
+            ..Default::default()
+        };
+        let feed = PadFeed::new(sample);
+        let mut route = Route::new(feed.clone(), TouchRecorder::default());
+        route.poll();
+        sample.primary.as_mut().unwrap().buttons = TOUCHPAD_CLICK;
+        sample.touchpad = Some(Touchpad {
+            device: 1,
+            fingers: [None, None],
+        });
+        feed.publish(sample);
+        route.poll();
+        route.poll();
+        assert_eq!(
+            route.sink.arrival,
+            [(Family::PlayStation, false), (Family::PlayStation, true)]
+        );
+        assert_eq!(route.sink.reports.last().unwrap().0.buttons, TOUCHPAD_CLICK);
     }
 
     #[test]

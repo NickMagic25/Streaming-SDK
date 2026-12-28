@@ -1,12 +1,14 @@
 //! Session-scoped desktop capture. Only an active connection accepts reports;
 //! the connection owner releases its held state before stopping the provider.
+#[cfg(any(windows, test))]
+mod hosted;
 pub(crate) mod provider;
 use crate::plugins::native::extra::LocalFeedback;
 use crate::plugins::{
     native::{Desktop, Plugins},
     packaged::{KEYS, MOUSE, TOUCH, key_claim},
 };
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use sdl3::mouse::MouseButton;
 use sdl3::{
     event::{Event, WindowEvent},
@@ -137,6 +139,8 @@ impl Held {
 struct State {
     active: bool,
     feedback: Option<(Instant, LocalFeedback)>,
+    #[cfg(windows)]
+    hosted_pointer: Option<[u8; 8]>,
     held: Held,
 }
 #[derive(Clone)]
@@ -159,6 +163,8 @@ impl Link {
         Self(Arc::new(Mutex::new(State {
             active: false,
             feedback: None,
+            #[cfg(windows)]
+            hosted_pointer: None,
             held: Held {
                 output: Output {
                     send: Box::new(send),
@@ -170,6 +176,13 @@ impl Link {
             },
         })))
     }
+    // This hint comes from the authenticated launch, never a saved user
+    // preference. Keep it scoped to the link and out of public DesktopOptions.
+    #[cfg(windows)]
+    pub(crate) fn set_hosted(&self, id: Option<[u8; 8]>) {
+        self.0.lock().expect("input state").hosted_pointer = id;
+    }
+
     pub fn open(&self) -> Live {
         self.0.lock().expect("input state").active = true;
         Live(self.clone())
@@ -235,9 +248,6 @@ pub(crate) fn show_cursor(on: bool) {
         }
     };
 }
-fn vk(sc: Scancode) -> Option<u8> {
-    streaming_input::vk(classic(sc)?.0)
-}
 fn mods(m: Mod) -> i8 {
     i8::from(m.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD))
         | i8::from(m.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)) << 1
@@ -267,6 +277,9 @@ pub struct Capture {
     link: Link,
     w: Window,
     p: Intent,
+    #[cfg(windows)]
+    pointer_mode: Option<hosted::PointerMode>,
+    builtin: Option<provider::Mapping>,
     mappers: Plugins<Desktop>,
     pads: BTreeMap<String, u32>, // each mapper's share of pad_buttons
     panels: Vec<Panel>,          // topmost first
@@ -282,20 +295,35 @@ pub struct Capture {
     region: bool,
     cursor: bool,
     ignore: BTreeSet<i32>,
-    finger: Option<(u64, bool)>,
+    finger: Option<(i64, bool)>,
     rest: (f32, f32), // relative motion not yet reported, below one unit
 }
 crate::plugins::builtin!(Capture, "sdl-desktop", "Desktop input", "desktop-input/1");
 
 impl Capture {
     pub fn new(link: Link, w: Window, p: Intent, mappers: Plugins<Desktop>) -> Self {
+        // Resolve the session map before starting playback. No worker startup
+        // or synchronous IPC belongs on the viewer's event path.
+        let builtin = provider::Mapping::load(p)
+            .inspect_err(|error| crate::incident::warn(
+                "desktop.map",
+                "Desktop input mapping failed",
+                error,
+                "Desktop capture disabled for this session. Local disconnect shortcuts still work.",
+            ))
+            .ok();
+        #[cfg(windows)]
+        let hosted_pointer = link.0.lock().expect("input state").hosted_pointer;
         Self {
             mappers,
+            #[cfg(windows)]
+            pointer_mode: hosted_pointer.and_then(hosted::PointerMode::open),
+            mapping_failed: builtin.is_none(),
+            builtin,
             pads: Default::default(),
             panels: vec![],
             pressed: Default::default(),
             clicked: None,
-            mapping_failed: false,
             viewport: Default::default(),
             local: 0,
             pad_buttons: 0,
@@ -359,6 +387,28 @@ impl Capture {
     pub fn sync(&mut self) {
         let acquire =
             self.enabled && !self.mapping_failed && self.link.live() && self.input_focused();
+        #[cfg(windows)]
+        if acquire && let Some(mode) = self.pointer_mode.as_ref() {
+            let position = mode.position(self.w.size());
+            let absolute = position.is_some();
+            if absolute != self.p.absolute {
+                self.p.absolute = absolute;
+                // Reconfigure SDL without releasing held buttons, keys or panels.
+                if self.acquired {
+                    self.grab();
+                    // SDL restores the old cursor when it leaves raw mode.
+                    // Replay the first absolute move through normal SDL mapping.
+                    if let Some((x, y)) = position {
+                        self.w
+                            .subsystem()
+                            .sdl()
+                            .mouse()
+                            .warp_mouse_in_window(&self.w, x as f32, y as f32);
+                    }
+                }
+                println!("[input] Hosted pointer mode changed, absolute={absolute}");
+            }
+        }
         if acquire && !self.acquired {
             self.grab()
         } else if !acquire && self.acquired {
@@ -620,6 +670,10 @@ impl Capture {
                 self.w.minimize();
             }
             Keycode::M => {
+                #[cfg(windows)]
+                {
+                    self.pointer_mode = None;
+                }
                 self.release();
                 self.p.absolute = !self.p.absolute
             }
@@ -741,110 +795,7 @@ impl Capture {
         if self.map(e) {
             return true;
         }
-        match *e {
-            KeyDown {
-                scancode: Some(s),
-                keymod,
-                repeat: false,
-                ..
-            }
-            | KeyUp {
-                scancode: Some(s),
-                keymod,
-                ..
-            } => {
-                if let Some(k) = vk(s) {
-                    let down = matches!(e, KeyDown { .. });
-                    self.link.use_active(|h| {
-                        Held::transition(&mut h.keys, k, down, || {
-                            h.output.key(k, down, mods(keymod))
-                        })
-                    });
-                }
-                true
-            }
-            MouseMotion {
-                which,
-                x,
-                y,
-                xrel,
-                yrel,
-                ..
-            } if which != u32::MAX => {
-                if self.p.absolute {
-                    self.position(x as i32, y as i32)
-                } else if (xrel, yrel) != (0., 0.) {
-                    self.link
-                        .use_active(|h| h.output.relative(short(xrel as i32), short(yrel as i32)))
-                }
-                true
-            }
-            MouseButtonDown {
-                which, mouse_btn, ..
-            }
-            | MouseButtonUp {
-                which, mouse_btn, ..
-            } if which != u32::MAX => {
-                let Some(n) = policy::button(mouse_btn as u8, self.p.swap) else {
-                    return false;
-                };
-                self.click(n, matches!(e, MouseButtonDown { .. }));
-                true
-            }
-            MouseWheel {
-                integer_x: x,
-                integer_y: y,
-                ..
-            } => {
-                self.scroll(
-                    policy::wheel(x, self.p.reverse),
-                    policy::wheel(y, self.p.reverse),
-                );
-                true
-            }
-            FingerDown {
-                finger_id, x, y, ..
-            } if self.finger.is_none() => {
-                self.finger = Some((finger_id, false));
-                if !self.p.trackpad {
-                    let (w, h) = self.w.size();
-                    self.position((x * w as f32) as i32, (y * h as f32) as i32);
-                    self.click(1, true)
-                }
-                true
-            }
-            FingerMotion {
-                finger_id,
-                x,
-                y,
-                dx,
-                dy,
-                ..
-            } if self.finger.is_some_and(|f| f.0 == finger_id) => {
-                let (w, h) = self.w.size();
-                if self.p.trackpad {
-                    self.link.use_active(|held| {
-                        held.output
-                            .relative((dx * w as f32) as i16, (dy * h as f32) as i16)
-                    });
-                    self.finger = Some((finger_id, true));
-                } else {
-                    self.position((x * w as f32) as i32, (y * h as f32) as i32)
-                }
-                true
-            }
-            FingerUp { finger_id, .. } if self.finger.is_some_and(|f| f.0 == finger_id) => {
-                if !self.p.trackpad {
-                    self.click(1, false)
-                } else if self.finger == Some((finger_id, false)) {
-                    self.click(1, true);
-                    self.click(1, false)
-                }
-                self.finger = None;
-                true
-            }
-            _ => false,
-        }
+        self.map_builtin(e)
     }
 }
 fn short(n: i32) -> i16 {
@@ -876,7 +827,10 @@ mod tests {
         }
         assert_eq!(log, [true, true, false]);
         assert!(keys.is_empty());
-        assert_eq!(vk(Scancode::A), Some(65));
+        assert_eq!(
+            streaming_input::vk(classic(Scancode::A).unwrap().0),
+            Some(65)
+        );
     }
     /// Saved bindings hold these names, whatever SDL calls the key today.
     #[test]

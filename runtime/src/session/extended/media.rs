@@ -135,6 +135,16 @@ pub(super) fn start(live: &mut Running, req: Start<'_>, n: rtsp::Negotiated) -> 
                         break;
                     };
                     let stamp = now();
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if last.elapsed() > Duration::from_secs(9)
+                        && let Some(at) = crate::session::INGRESS
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|q| q.local_picture)
+                    {
+                        last = last.max(at);
+                    }
                     if last.elapsed() > Duration::from_secs(10) {
                         failed("no valid video for ten seconds");
                         break;
@@ -324,6 +334,7 @@ fn deliver(f: Frame, source_us: u64, hdr: bool, full_range: bool) -> bool {
         );
     }
     StreamIo::ingest(f.data.len(), f.independent, f.packets.len(), || {
+        let (hdr, _metadata) = super::HDR.lock().unwrap().resolve(hdr);
         Some(crate::video::AccessUnit {
             data: f.data,
             pyro_packets: f.packets,
@@ -339,7 +350,7 @@ fn deliver(f: Frame, source_us: u64, hdr: bool, full_range: bool) -> bool {
             hdr,
             full_range,
             #[cfg(linux_pyrowave)]
-            mastering: if hdr { super::mastering() } else { None },
+            mastering: _metadata.map(crate::video::Mastering::from_wire),
             arrived: Instant::now(),
         })
     })

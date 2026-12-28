@@ -5,11 +5,17 @@ edition = "2024"
 publish = false
 
 [features]
+default = ["multiseat"]
+multiseat = ["dep:moonlight-multiseat"]
 # The macOS `bench-video` command, and its reference Metal renderer.
 bench = []
 bench-metal-direct = ["bench"]
 
 [dependencies]
+qrcode = { version = "0.14.1", default-features = false }
+vibeshine-sdk-security = { path = "../host/security" }
+moonlight-launch-sdk = { path = "launch-sdk" }
+moonlight-multiseat = { path = "multiseat", optional = true }
 streaming-hud = { path = "../modules/hud" }
 streaming-plugins = { path = "../plugins", features = ["player-modules"] }
 streaming-redirection = { path = "../modules/redirection", features = ["client"] }
@@ -43,7 +49,16 @@ pkg-config = "0.3.34"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Graphics_CompositionSwapchain", "Win32_Graphics_DirectComposition", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Memory"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["process", "event", "net"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+vibeshine-sdk-sandbox = { path = "../host/sandbox" }
+
+[profile.release.package.tsuki-core-worker]
+strip = "symbols"
 
 # Opens windows on the main thread and exits 77 when skipped, so it only runs
 # when named: cargo test --release --test sdl_zerocopy -- all
@@ -53,5 +68,5 @@ harness = false
 test = false
 
 [workspace]
-members = ["streaming"]
+members = ["streaming", "native/core-builtin", "multiseat", "launch-sdk"]
 resolver = "3"

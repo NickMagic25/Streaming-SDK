@@ -3,6 +3,8 @@
 //! remain with Capture even if a mapper suppresses or remaps an event.
 use super::*;
 use crate::control::Result;
+mod builtin;
+pub(super) use builtin::Mapping;
 
 #[repr(C)]
 #[derive(Default)]

@@ -35,8 +35,9 @@ for example in zoom split pattern; do
         -lGL -o "$work/core-plugins/core.$slot.$example.so"
     cp "client/examples/draw/$slot.$example.json" "$work/core-plugins/"
 done
-"$player" plugins check-media
-SDL_VIDEODRIVER=offscreen LIBGL_ALWAYS_SOFTWARE=1 "$player" play runtime/assets/sweep-720p.h264au \
+# The example installs shared libraries for the remaining draw checks.
+M7_CORE_SANDBOX=off "$player" plugins check-media
+M7_CORE_SANDBOX=off SDL_VIDEODRIVER=offscreen LIBGL_ALWAYS_SOFTWARE=1 "$player" play runtime/assets/sweep-720p.h264au \
     > "$work/draw.log" 2>&1 || { cat "$work/draw.log"; exit 1; }
 for plugin in video-draw.zoom video-draw.split video-source.pattern; do
     grep -F "opened core.$plugin " "$work/draw.log"

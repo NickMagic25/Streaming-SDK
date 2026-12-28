@@ -52,7 +52,7 @@ fn registered() -> &'static (Application<String>, PluginManager) {
     if APP.get().is_none() {
         static TEST: std::sync::LazyLock<(Application<String>, PluginManager)> =
             std::sync::LazyLock::new(|| {
-                let app = Application::new("Test client", "moonlight-7");
+                let app = Application::new("Test client", "tsuki");
                 (
                     app.map(|s| String::from(*s)),
                     app.plugin_manager(ApplicationPaths::default()).unwrap(),
@@ -154,6 +154,7 @@ impl<'a> Application<&'a str> {
     fn plugin_manager(self, paths: ApplicationPaths) -> Result<PluginManager> {
         self.validate()?;
         Ok(PluginManager::new(self.id, self.version, paths)?
+            .with_bundled_providers_only(crate::plugins::authority::isolated())
             .with_builtins(crate::plugins::compiled()))
     }
 
@@ -194,6 +195,9 @@ impl<'a> Application<&'a str> {
         }
         let mut plugins = self.plugin_manager(paths)?;
         configure(&mut plugins)?;
+        if crate::plugins::authority::isolated() && !streaming_input::policy::prepare_bundled() {
+            return Err("native input policy is already active".into());
+        }
         // Publish only after validation and registration. A failed attempt
         // or a caller losing the race leaves no strings in process storage.
         APP.set((self.map(|s| String::from(*s)), plugins))
@@ -254,6 +258,8 @@ impl Client {
     /// If Some, exit with the returned status instead of opening a second UI.
     pub fn worker(&mut self) -> Option<ExitCode> {
         match std::env::args_os().nth(1)?.to_str()? {
+            #[cfg(target_os = "linux")]
+            "--native-filter-worker" => Some(crate::backend_main()),
             "--local-audio-worker" | "--audio-worker" => Some(crate::backend_main()),
             _ => None,
         }
@@ -315,6 +321,7 @@ impl Client {
         options: FixtureOptions,
         stop: &Arc<AtomicBool>,
     ) -> Result<()> {
+        let _scope = crate::plugins::authority::playback(false, options.managed_plugins)?;
         options.play(path, stop, None)
     }
 
@@ -330,6 +337,7 @@ impl Client {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _scope = crate::plugins::authority::playback(true, request.managed_plugins)?;
         session::stream(address, app, stop, request.into_options()?)
     }
 }

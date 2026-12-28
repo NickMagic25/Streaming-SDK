@@ -6,7 +6,10 @@ pub(crate) mod draw;
 pub(crate) mod extra;
 pub(crate) mod hooks;
 pub(crate) mod protocol;
-use super::packaged::{Arranged, Preferences, Selection, Slot};
+use super::{
+    authority,
+    packaged::{Arranged, Preferences, Provider, Selection, Slot},
+};
 use crate::{
     control::Result,
     desktop::provider::{DesktopEvent, Report},
@@ -39,9 +42,87 @@ pub(crate) struct Controller {
     pub family: u32,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+unsafe extern "C" {
+    fn m7_repair_broker() -> *const abi::Table;
+    fn m7_repair_probe(path: *const c_void) -> i32;
+    fn m7_repair_open(path: *const c_void, info: *const Open) -> Context;
+}
+
+fn dispatch(slot: Slot, provider: &Provider) -> Result<abi::Dispatch> {
+    let grants = authority::callbacks(slot, provider)?;
+    // Linked callbacks belong to the application itself. Registration
+    // rejects file references, imports and exports on such providers.
+    if provider.is_linked() || !authority::isolated() {
+        return Ok(abi::Dispatch {
+            grants,
+            repair: None,
+        });
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if slot == Slot::VideoRepair
+        && provider.id() == "core.video-repair.fsr3"
+        && !provider.requires_native_api()
+    {
+        #[cfg(target_os = "linux")]
+        let path = CString::new(provider.path().as_os_str().as_encoded_bytes())?;
+        #[cfg(windows)]
+        let path: Vec<u16> =
+            std::os::windows::ffi::OsStrExt::encode_wide(provider.path().as_os_str())
+                .chain([0])
+                .collect();
+        // Playback starts the worker at open. Preflight never opens a device.
+        if matches!(authority::active()?, authority::Command::CheckMedia)
+            // SAFETY: path is a live, NUL-terminated, platform-native string.
+            && unsafe { m7_repair_probe(path.as_ptr().cast()) } != 0
+        {
+            return Err("FSR SDK worker failed preflight".into());
+        }
+        return Ok(abi::Dispatch {
+            grants,
+            repair: Some(abi::RepairBroker {
+                table: m7_repair_broker,
+                open: m7_repair_open,
+                path,
+            }),
+        });
+    }
+    Err(format!(
+        "{} has no compatible SDK worker for {}",
+        provider.id(),
+        slot.interface()
+    )
+    .into())
+}
+
+pub(super) fn install_frame_clock() {
+    unsafe extern "C" {
+        fn ml_frame_clock() -> u64;
+    }
+    // SAFETY: linked transport clock, valid on all threads for process lifetime.
+    unsafe {
+        abi::install_frame_clock(ml_frame_clock);
+    }
+}
+
 pub(crate) fn preflight(args: &[&str]) -> Result<bool> {
+    if args == ["plugins", "check-media"] {
+        // SAFETY: check the authority and binding before each load. The
+        // broker uses a static repair table and a platform-native path.
+        let checked = unsafe { crate::plugins::manager().check_media_with(Some(dispatch))? };
+        for m in &checked {
+            println!("{}\t{}\tABI {}", m.id, m.contract, m.abi);
+        }
+        println!("checked {} package media providers", checked.len());
+        return Ok(true);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    return crate::video::pacing_plugin::preflight(args);
+    #[cfg(not(any(windows, target_os = "linux")))]
     // SAFETY: only explicit distributor checks run trusted package code.
-    unsafe { crate::plugins::manager().run_preflight(args) }
+    unsafe {
+        crate::plugins::manager().run_preflight(args)
+    }
 }
 
 // The same ABI table is used for every slot. Keep the role in the Rust type
@@ -70,7 +151,7 @@ impl<Role> Factory<Role> {
     fn prepare(slot: Slot, selection: Selection) -> Result<Self> {
         // SAFETY: only the application package supplies native libraries.
         Ok(Self(
-            unsafe { abi::Factory::prepare(slot, selection)? },
+            unsafe { abi::Factory::prepare_with(slot, selection, Some(dispatch))? },
             PhantomData,
         ))
     }
@@ -98,7 +179,7 @@ impl<Role> Factories<Role> {
     pub(crate) fn load(slot: Slot, arranged: Arranged) -> Result<Self> {
         // SAFETY: selection is limited to the trusted application package.
         Ok(Self(
-            unsafe { abi::Factories::load(slot, arranged)? },
+            unsafe { abi::Factories::load_with(slot, arranged, Some(dispatch))? },
             PhantomData,
         ))
     }
@@ -185,8 +266,8 @@ macro_rules! shared_role {
 }
 
 pub(crate) enum Stream {}
-media_role!(Host, Host);
-media_role!(Session, Session);
+pub(crate) enum Host {}
+pub(crate) enum Session {}
 media_role!(VideoDecoder, Decoder);
 media_role!(VideoRenderer, Renderer);
 shared_role!(VideoFilter, VideoFilter);

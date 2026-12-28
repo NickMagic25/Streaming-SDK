@@ -4,9 +4,14 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# The standalone pointer converter needs neither a loader nor an update client.
+[features]
+default = ["host"]
+host = ["dep:streaming-updates", "dep:libloading"]
+
 [dependencies]
-streaming-updates = { path = "../updates" }
-libloading = "0.8.9"
+streaming-updates = { path = "../updates", optional = true }
+libloading = { version = "0.8.9", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security", "Win32_UI_Input_KeyboardAndMouse"] }
@@ -22,8 +27,10 @@ crate-type = ["cdylib"]
 
 [[example]]
 name = "vhf_port"
+required-features = ["host"]
 crate-type = ["cdylib"]
 
 [[example]]
 name = "desktop_input"
+required-features = ["host"]
 crate-type = ["cdylib"]

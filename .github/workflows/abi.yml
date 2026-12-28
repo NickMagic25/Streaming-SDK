@@ -46,6 +46,8 @@ jobs:
           cargo check --locked --all-targets --no-default-features --features host-managers,host-modules
           cargo check --locked --all-targets --no-default-features --features viewer-managers,viewer-modules
           cargo test --locked --no-default-features
+          # The player embeds an offline worker from the runtime workspace.
+          cargo fetch --manifest-path ../runtime/Cargo.toml --locked
           cargo clippy --locked --all-features --all-targets -- -D warnings
           cargo test --locked --all-features
           cargo build --locked --all-features

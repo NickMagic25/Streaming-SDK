@@ -6,11 +6,16 @@ If your app already handles playback, use the [standalone plugin manager](../abi
 
 To keep an application filter or renderer, use `Endpoint::open_with` and set `"linked":{"filter":true,"renderer":true}` in the client configuration. Enable only the roles you implement. Handle the [media callbacks](../abi/client.md#linked-application-media) and set `managed_plugins` in the video options. For existing native tables, use [deferred registration](../abi/client.md#native-playback-providers). Repeat registration in each worker or launcher process.
 
+On Windows and Linux, the player runs its stock plugin policies in a shared User worker by default. Application callbacks registered at startup still run in the application. The SDK rejects library references and package dependencies on these callbacks. A native replacement library or launcher scene requires explicit native mode. Use the Tsuki Diagnostics setting, or set `M7_CORE_SANDBOX=off` for a trusted SDK client process before startup. Linux local filters keep their separate worker in both modes.
+
 ## Run without an application checkout
 
 From the SDK root on Linux, use a current Rust toolchain, C and C++ compilers, CMake, pkg-config, Python 3, and development packages for OpenSSL, SDL 3 (3.4 or newer), OpenGL, FFmpeg (avcodec, avutil and swscale), Opus and FreeType. Install ALSA and Wayland development packages for those integrations. For native PyroWave, install Vulkan headers and a Vulkan driver, qmake6, make, patch, glslc and glslangValidator. See the [Linux CI packages](../.github/workflows/sdk.yml).
 
+Linux and Windows builds embed a worker compiled offline from the runtime workspace. Fetch that workspace’s locked dependencies before the first build. Linux workers require `/usr/bin/python3`, `/usr/bin/bwrap` (Bubblewrap), libseccomp and working user namespaces.
+
 ```sh
+cargo fetch --manifest-path runtime/Cargo.toml --locked
 cargo build --manifest-path examples/client/Cargo.toml --locked
 examples/client/target/debug/standalone-client sample
 examples/client/target/debug/standalone-client play runtime/assets/sweep-720p.h264au
@@ -52,7 +57,7 @@ fn main() -> Result<ExitCode> {
 }
 ```
 
-For a custom UI, open one client on the main thread and run one blocking session at a time. On desktop, call `worker` before opening the UI. A Boolean result is an audio subprocess exit status. Only `null` continues to the UI. Android runs audio on a worker thread. Use a stable application ID for pairing and plugin data.
+For a custom UI, open one client on the main thread and run one blocking session at a time. On desktop, call `worker` before opening the UI. A Boolean result is a subprocess exit status for audio or a local filter. Only `null` continues to the UI. Android runs audio on a worker thread. Use a stable application ID for pairing and plugin data.
 
 For explicit storage, set `private_data` and `bundled_plugins` to absolute, existing directories in the configuration. The SDK appends the storage ID under `private_data`. Point `bundled_plugins` at the trusted package directory containing native libraries and bindings. Keep it separate from user-writable settings and pass the same paths on worker startup. From [SDLActivity](../examples/client/android/README.md), open the client in `SDL_main` with `"android":true` and omit `private_data`.
 
@@ -181,7 +186,7 @@ call modules\client\pyro\build.cmd
 call modules\client\pyro\test-renderer.cmd
 ```
 
-Copy `modules\client\pyro\moonlight7-pyro.dll` beside the executable for PyroWave playback.
+Copy `modules\client\pyro\tsuki-pyro.dll` beside the executable for PyroWave playback.
 
 Run the graphical checks in a signed-in desktop session. The draw test builds its own plugin DLLs and checks 8-bit and 10-bit rendering, direct plane uploads, redraws, HUD ordering and resize.
 
@@ -189,6 +194,7 @@ Run the graphical checks in a signed-in desktop session. The draw test builds it
 export CMAKE_GENERATOR=Ninja
 # Link Rust and the native transport to the same UCRT64 OpenSSL DLLs.
 export OPENSSL_STATIC=0
+cargo fetch --manifest-path runtime/Cargo.toml --locked
 cargo test --manifest-path runtime/Cargo.toml --workspace --locked
 cargo build --manifest-path examples/client/Cargo.toml --locked --release
 examples/client/target/release/standalone-client.exe play runtime/assets/sweep-720p.h264au

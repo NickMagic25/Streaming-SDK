@@ -21,6 +21,8 @@ impl Peer {
         tls.cert_store_mut().add_cert(client.cert.clone())?;
         tls.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
         let paired = Paired {
+            launcher: false,
+            status_path: "serverinfo",
             endpoint: Endpoint(addr),
             host_id: "fixture".into(),
             https_port: addr.port(),
@@ -154,6 +156,7 @@ fn paired_launch_and_resume_use_only_current_public_fields() -> Result<()> {
                 profile,
                 42,
                 action,
+                None,
                 "&corever=1",
                 &fields,
                 audio,
@@ -161,6 +164,8 @@ fn paired_launch_and_resume_use_only_current_public_fields() -> Result<()> {
                 false,
                 crate::video::Mode::default(),
                 &stop,
+                #[cfg(any(windows, target_os = "linux"))]
+                false,
             );
             (started, server.join().unwrap())
         });
@@ -227,5 +232,89 @@ fn paired_preparation_is_released_once_after_cancelled_start() -> Result<()> {
         peer.listener.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+    Ok(())
+}
+
+#[test]
+fn launch_features_require_current_paired_identity_and_selected_status_path() -> Result<()> {
+    let (peer, host) = Peer::paired()?;
+    let host = host.with_status("managed/status");
+    let info = r#"<hostname>test</hostname><uniqueid>fixture</uniqueid><PairStatus>1</PairStatus>
+        <appversion>7.1.0.0</appversion><state>TEST_SERVER_FREE</state><currentgame>0</currentgame>
+        <VibeshinePairedSessionControl>1</VibeshinePairedSessionControl>
+        <VibeshinePlugins version="1"><Feature id="multiseat" client="core.multiseat"
+            provider="multiuser" version="1" capability="console"/></VibeshinePlugins>"#;
+    let read = |body: &str| {
+        thread::scope(|scope| {
+            let server = scope.spawn(|| peer.reply("managed/status", body));
+            let result = host.launch_server();
+            server.join().unwrap().unwrap();
+            result
+        })
+    };
+    let snapshot = read(info)?;
+    assert_eq!(snapshot.features.len(), 1);
+    assert_eq!(snapshot.features[0].capability, "console");
+    assert!(read(&info.replace("fixture", "other")).is_err());
+    assert!(read(&info.replace("PairStatus>1", "PairStatus>0")).is_err());
+    // A malformed feature disables that action while the library remains usable.
+    assert!(
+        read(&info.replace("console", "http://example.invalid/"))?
+            .features
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn retry_requires_a_gamestream_busy_response() {
+    let http = read_http(&b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n"[..]).unwrap_err();
+    let busy = document(r#"<root status_code="409"/>"#).unwrap_err();
+    let missing = document(r#"<root status_code="404"/>"#).unwrap_err();
+    assert!(is_gamestream_busy(busy.as_ref()));
+    assert!(!is_gamestream_busy(http.as_ref()));
+    assert!(!is_gamestream_busy(missing.as_ref()));
+}
+
+#[test]
+fn worker_quit_rechecks_generation_and_addresses_only_the_isolated_session() -> Result<()> {
+    let active = "0123456789abcdef0123456789abcdef";
+    let stale = "123456789abcdef0123456789abcdef0";
+    let info = format!(
+        "<hostname>test</hostname><uniqueid>fixture</uniqueid><PairStatus>1</PairStatus>\
+         <appversion>7.1.0.0</appversion><state>TEST_SERVER_BUSY</state><currentgame>42</currentgame>\
+         <VibeshinePairedSessionControl>1</VibeshinePairedSessionControl>\
+         <WorkerGeneration>{active}</WorkerGeneration>"
+    );
+    for generation in [stale, active] {
+        let (peer, host) = Peer::paired()?;
+        let route = moonlight_launch_sdk::SessionControl {
+            status: "isolated/status",
+            cancel: "isolated/cancel",
+        };
+        thread::scope(|scope| -> Result<()> {
+            let server = scope.spawn(|| -> Result<()> {
+                peer.reply("isolated/status", &info)?;
+                if generation == active {
+                    let query = peer.reply("isolated/cancel", "<cancel>1</cancel>")?;
+                    expect(&query, "pairedSessionApp", Some("42"));
+                    expect(&query, "workerGeneration", Some(active));
+                }
+                Ok(())
+            });
+            let result = host.quit_worker(route, &hex::encode("fixture"), 42, generation);
+            server.join().unwrap()?;
+            if generation == active {
+                result?;
+            } else {
+                assert!(result.unwrap_err().to_string().contains("game has changed"));
+                assert_eq!(
+                    peer.listener.accept().unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+            Ok(())
+        })?;
+    }
     Ok(())
 }

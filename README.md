@@ -1,5 +1,7 @@
 # Streaming SDK
 
+Licensed under the [GNU General Public License, version 3 only](LICENSE.md).
+
 The [C API](abi/README.md) is the common application interface for the host, client, workers and plugin managers. The runtime is written in Rust. C++, Rust, Python, Go, C#, Java, Kotlin, Swift and Objective-C call its versioned C symbols. Start with the [same request in C and Rust](abi/README.md#try-the-same-request-in-c-and-rust) or browse the [operation catalog](abi/catalog.md).
 
 Build a [standalone client](runtime/README.md), a [host](host/README.md) or an extension with this repository. [Tsuki](https://github.com/Nonary/Tsuki) and [Amaterasu](https://github.com/Nonary/Amaterasu) pin a revision as their `sdk` submodule. For a plugin, start with the revision used by its target application.

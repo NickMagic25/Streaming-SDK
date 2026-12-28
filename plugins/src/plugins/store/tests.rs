@@ -6,8 +6,8 @@ use openssl::{
 use serde_json::{Value, json};
 
 const CLIENT: &str = "1.0.0";
-const LIFT: &str = "moonlight.shadow-lift";
-const EVENING: &str = "moonlight.evening";
+const LIFT: &str = "tsuki.shadow-lift";
+const EVENING: &str = "tsuki.evening";
 const TEST_REPO: &str = "https://publisher.test/";
 
 fn enabled_library() -> State {
@@ -114,7 +114,10 @@ fn unsigned_edits_cannot_pass_enable_or_session_verification() {
             "digest" => p.manifest.sha256 = "11".repeat(32),
             "signature" => p.signature = "ff".repeat(64),
             "receipt" => p.receipt = "22".repeat(32),
-            "dependencies" => p.manifest.dependencies.push(EVENING.into()),
+            "dependencies" => {
+                p.manifest.links.dependencies =
+                    crate::plugins::dependencies::Required::Legacy(vec![EVENING.into()])
+            }
             "config" => p.config = strength(json!("90")),
             // Roundtrip as a disk editor would: cached verification is never accepted
             // from a save file. Do NOT mutate an already memoized receipt in memory.
@@ -156,7 +159,7 @@ fn signed_repo(
         None => (raw.clone(), json!([])),
         Some(old) => {
             let transition = [
-                b"moonlight7-repository-key-rotation/v1\0".as_slice(),
+                b"tsuki-repository-key-rotation/v1\0".as_slice(),
                 raw.as_slice(),
             ]
             .concat();
@@ -199,7 +202,7 @@ fn signed_face_map_survives_enable_update_and_restart() {
     m.settings.clear();
     let dir = tempfile::tempdir().unwrap();
     for (serial, buttons) in [(1, [1, 0, 3, 2]), (2, [3, 1, 0, 2])] {
-        let mut bytes = format!("moonlight7-module/1\n{}\n{id}\n", m.contract).into_bytes();
+        let mut bytes = format!("tsuki-module/1\n{}\n{id}\n", m.contract).into_bytes();
         bytes.extend(buttons);
         m.sha256 = hex::encode(sha256(&bytes));
         m.version = format!("1.0.{serial}");
@@ -314,7 +317,7 @@ fn rotation_and_catalog_pruning_do_not_invalidate_old_installations() {
     );
     assert_problem(s.verify_installed(LIFT), Problem::DamagedPackage);
 
-    let mut next = m;
+    let mut next = m.clone();
     next.version = "1.1.0".into();
     // A new signed revision cannot silently discard existing overrides or switch
     // off a working filter to hide a missing dependency.
@@ -326,7 +329,10 @@ fn rotation_and_catalog_pruning_do_not_invalidate_old_installations() {
         let mut broken = next.clone();
         match problem {
             Problem::BadConfig => broken.settings.clear(),
-            Problem::Dependency => broken.dependencies.push("other.required".into()),
+            Problem::Dependency => {
+                broken.links.dependencies =
+                    crate::plugins::dependencies::Required::Legacy(vec!["other.required".into()])
+            }
             _ => (),
         }
         s.repositories.insert(
@@ -349,7 +355,7 @@ fn rotation_and_catalog_pruning_do_not_invalidate_old_installations() {
             }),
             problem,
         );
-        assert_eq!(s.installed[LIFT].manifest.version, "1.0.0");
+        assert_eq!(s.installed[LIFT].manifest.version, m.version);
         assert!(s.selected(false).is_ok() && s.installed[LIFT].enabled);
     }
     s.repositories.insert(
@@ -379,8 +385,7 @@ fn authenticated_artifact_and_signed_catalog_must_agree_on_identity_and_contract
             advertised.id = "other.module".into();
             bytes.clone()
         } else {
-            let mut b =
-                format!("moonlight7-module/1\ncontroller/face-map/1\n{LIFT}\n").into_bytes();
+            let mut b = format!("tsuki-module/1\ncontroller/face-map/1\n{LIFT}\n").into_bytes();
             b.extend([1, 0, 2, 3]);
             b
         };
@@ -497,10 +502,10 @@ fn admission_receipt_is_not_a_license_to_roll_back_or_fork_catalogs() {
     s.enable(LIFT, true).unwrap();
     // These are individually valid signed receipts. Same signer is not enough.
     for (serial, version, problem) in [
-        (8, "1.0.0", Problem::DamagedPackage),
+        (8, "1.0.1", Problem::DamagedPackage),
         (9, "1.1.0", Problem::DamagedPackage),
         (10, "0.9.9", Problem::NoUpdate),
-        (10, "1.0.0+other-build", Problem::NoUpdate),
+        (10, "1.0.1+other-build", Problem::NoUpdate),
     ] {
         let mut next = m.clone();
         next.version = version.into();
@@ -522,7 +527,8 @@ fn admission_receipt_is_not_a_license_to_roll_back_or_fork_catalogs() {
 #[test]
 fn dependent_protection_does_not_trust_unsigned_edits() {
     let (mut consumer, bytes) = artifact();
-    consumer.dependencies = vec![EVENING.into()];
+    consumer.links.dependencies =
+        crate::plugins::dependencies::Required::Legacy(vec![EVENING.into()]);
     let k = PKey::generate_ed25519().unwrap();
     let mut s = State::default();
     s.repositories
@@ -604,4 +610,46 @@ fn running_revision_identifies_the_admitted_source_manifest_and_effective_config
     s.configure(LIFT, strength(json!(0))).unwrap();
     assert_ne!(active(&s).revision, updated.revision);
     assert_eq!(serde_json::to_value(running).unwrap(), original);
+}
+
+#[test]
+fn signed_channels_are_scoped_and_cannot_downgrade() {
+    let key = PKey::generate_ed25519().unwrap();
+    let (mut stable, bytes) = artifact();
+    stable.version = "1.0.0".into();
+    let mut preview = stable.clone();
+    preview.version = "2.0.0-rc.1".into();
+    let dir = tempfile::tempdir().unwrap();
+    let load = |_: &Source, _: &Manifest| Ok((bytes.clone(), sign(&key, &bytes)));
+    change_at(dir.path(), CLIENT, |s| {
+        s.repositories.insert(
+            TEST_REPO.into(),
+            signed_repo(&key, None, 1, vec![preview.clone(), stable.clone()]),
+        );
+        s.install_with(TEST_REPO, LIFT, false, load)?;
+        assert_eq!(s.installed[LIFT].manifest.version, stable.version);
+        assert_problem(
+            s.install_with(TEST_REPO, LIFT, true, load),
+            Problem::NoUpdate,
+        );
+        s.set_channel(TEST_REPO, LIFT, true)?;
+        assert!(!s.previews(OFFICIAL, LIFT) && !s.previews(TEST_REPO, EVENING));
+        Ok(())
+    })
+    .unwrap();
+    change_at(dir.path(), CLIENT, |s| {
+        assert!(s.previews(TEST_REPO, LIFT));
+        s.install_with(TEST_REPO, LIFT, true, load)?;
+        assert_eq!(s.installed[LIFT].manifest.version, preview.version);
+        s.set_channel(TEST_REPO, LIFT, false)?;
+        assert_problem(
+            s.install_with(TEST_REPO, LIFT, true, load),
+            Problem::NoUpdate,
+        );
+        s.verify_installed(LIFT)
+    })
+    .unwrap();
+    let s = read_at(dir.path(), CLIENT).unwrap();
+    assert!(!s.previews(TEST_REPO, LIFT));
+    s.verify_installed(LIFT).unwrap();
 }

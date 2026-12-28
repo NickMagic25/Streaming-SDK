@@ -37,7 +37,7 @@ def client(Scenario, root):
     s.call("plugins.identity", result=config)
 
     # Use only the bundled offline collection and the pristine built-in page.
-    collection, plugin = "moonlight:collection", "moonlight.shadow-lift"
+    collection, plugin = "tsuki:collection", "tsuki.shadow-lift"
     revision = "11fa1237af5919580baab9addb6a6b6c449351d6f7152351eca86749bb3cb9a2"
 
     def grayscale(state):

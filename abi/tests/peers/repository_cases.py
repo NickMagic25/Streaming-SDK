@@ -7,9 +7,9 @@ from tempfile import TemporaryDirectory
 
 
 COLLECTION = Path(__file__).resolve().parents[3] / "plugins/assets/plugin-collection"
-OFFICIAL = "moonlight:collection"
-FILTER = "moonlight.shadow-lift"
-PAD = "moonlight.southpaw"
+OFFICIAL = "tsuki:collection"
+FILTER = "tsuki.shadow-lift"
+PAD = "tsuki.southpaw"
 
 
 def problem(code):

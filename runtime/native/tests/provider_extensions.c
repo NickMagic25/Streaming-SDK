@@ -1,4 +1,5 @@
 // Independent consumer of the installed headers. No client-private symbols.
+#include "provider_outputs.h"
 #include "provider_extensions.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,7 +7,9 @@
 
 static void record(const char *event) {
 #ifdef RESULT
-    FILE *f = fopen(RESULT, "a");
+    // The audio sink and controller may log separate events in one session.
+    const char *path = getenv(!strcmp(SLOT, "audio-output") ? "M7_TEST_POLLS" : "M7_TEST_EVENTS");
+    FILE *f = fixture_append(path ? path : RESULT, "a");
     if (!f) abort();
     fprintf(f, "%s\n", event);
     fclose(f);

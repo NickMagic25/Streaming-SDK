@@ -13,6 +13,8 @@ namespace {
 std::mutex lock;
 M7StreamStats window{}, completed{};
 M7RepaintStats sessionRepaints{};
+M7RemoteStats remote{};
+uint64_t remoteAt;
 // Completed Vulkan pictures lag submission by two slots. Keep their own
 // denominator and expire them on the same 100 ms grid as the score.
 struct PixelCounts { uint64_t frames, edited, pixels, changed; };
@@ -97,6 +99,7 @@ void captureText(const M7CaptureStats& c, const M7CaptureWindow* window, char* t
 void ml_stats_start(uint64_t now,const int32_t *settings) {
     std::lock_guard guard(lock); window = completed = {}; since = now;
     sessionRepaints = {};
+    remote = {};
     video = {};
     pixelTick = now/100000;
     pixelReport = now;
@@ -214,6 +217,16 @@ void ml_stats_append_repaint(char *text,size_t size,const M7RepaintStats *s,int 
 }
 void ml_stats_read(uint64_t now,M7StreamStats *out) {
     std::lock_guard guard(lock); roll(now); *out = completed;
+}
+void ml_stats_remote(uint64_t now,const M7RemoteStats *report) {
+    std::lock_guard guard(lock); remote = *report; remoteAt = now;
+}
+void ml_stats_remote_read(uint64_t now,M7RemoteStats *out) {
+    // The host reports every second. Three missed reports leave nothing current to show.
+    std::lock_guard guard(lock);
+    // The network thread can store a report after the renderer sampled its clock.
+    const bool fresh = now < remoteAt || now - remoteAt < 3000000;
+    *out = remote.window_ms && fresh ? remote : M7RemoteStats{};
 }
 
 void ml_stats_compact(const M7PolicyStats *p,const M7CaptureStats *c,const M7CaptureWindow *window,int32_t flip_delay_us,M7CompactText *out) {

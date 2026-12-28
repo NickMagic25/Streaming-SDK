@@ -28,10 +28,90 @@ use std::{
 };
 
 const FIRST_VIDEO_BUDGET: Duration = Duration::from_secs(10);
+fn defer_viewer(launcher: bool) -> bool {
+    launcher && cfg!(any(windows, target_os = "macos", target_os = "linux"))
+}
+
+// Cocoa creates the SDL window before host admission. Keep the launcher
+// visible until the renderer accepts video. DXGI needs a visible swapchain.
+fn viewer_ready(submitted: u64) -> bool {
+    !cfg!(target_os = "macos") || submitted > 0
+}
+
 const START_BUDGET: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(5);
 static INGRESS: Mutex<Option<Queue>> = Mutex::new(None);
 static VIDEO_AVAILABLE: Condvar = Condvar::new();
+
+// A live Vulkan handoff can finish or receive its successor first. Keep
+// the wakeup independent of INGRESS: the presentation worker must never
+// queue behind a transport copying a multi-megabyte picture.
+#[cfg(linux_pyrowave)]
+pub(crate) mod decode_window {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Closed,
+        Waiting,
+        Arrived,
+    }
+
+    pub(crate) struct Window {
+        state: Mutex<State>,
+        changed: Condvar,
+    }
+
+    // Like INGRESS, there is one live stream. finish() joins each handoff
+    // before the viewer can arm the next one.
+    pub(crate) static SUCCESSOR: Window = Window::new();
+
+    impl Window {
+        pub(super) const fn new() -> Self {
+            Self {
+                state: Mutex::new(State::Closed),
+                changed: Condvar::new(),
+            }
+        }
+
+        pub(crate) fn arm(&self) {
+            *self.state.lock().unwrap() = State::Waiting;
+        }
+
+        pub(super) fn arrived(&self) {
+            let mut state = self.state.lock().unwrap();
+            if *state == State::Waiting {
+                *state = State::Arrived;
+                drop(state);
+                self.changed.notify_one();
+            }
+        }
+
+        pub(crate) fn close(&self) {
+            // Called by the native worker. Always release a waiting viewer.
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Closed;
+            self.changed.notify_one();
+        }
+
+        pub(crate) fn wait(&self, limit: Duration) -> bool {
+            let (state, _) = self
+                .changed
+                .wait_timeout_while(self.state.lock().unwrap(), limit, |s| *s == State::Waiting)
+                .unwrap();
+            *state == State::Arrived
+        }
+    }
+}
+
+#[cfg(linux_pyrowave)]
+pub(crate) fn take_video_successor(sequence: u32, horizon: u64) -> Option<(u64, AccessUnit)> {
+    INGRESS
+        .try_lock()
+        .ok()?
+        .as_mut()?
+        .take_successor(sequence, horizon)
+}
 #[cfg(linux_pyrowave)]
 static WAKE_ON_HEADER: AtomicBool = AtomicBool::new(false);
 
@@ -67,12 +147,37 @@ pub(crate) fn wait_video_header(limit: Duration, unchanged: impl Fn() -> bool) {
 
 #[derive(Default)]
 pub(crate) struct ConnectionProgress {
+    #[cfg(any(windows, target_os = "linux"))]
+    allow_local: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    local: Mutex<Option<crate::video::local::Channel>>,
     #[cfg(sdl_controllers)]
     pub(crate) stats_toggle: AtomicBool,
     pub(crate) muted: AtomicBool,
     pub(crate) presented: std::sync::atomic::AtomicU64,
+    // Long desktop admission can have its own provider-declared timeout.
+    // Once admitted, the normal media deadline applies again.
+    startup_deadline: Mutex<Option<Instant>>,
     started: Mutex<Option<Instant>>,
     pub(crate) request_idr: AtomicBool,
+}
+
+impl ConnectionProgress {
+    fn allow_startup(&self, now: Instant, budget: Duration) -> Result<()> {
+        let until = now
+            .checked_add(budget)
+            .ok_or("invalid host startup timeout")?;
+        *self.startup_deadline.lock().expect("startup clock") = Some(until);
+        Ok(())
+    }
+
+    fn startup_expired(&self, requested: Instant, now: Instant) -> bool {
+        now >= self
+            .startup_deadline
+            .lock()
+            .expect("startup clock")
+            .unwrap_or(requested + START_BUDGET)
+    }
 }
 
 #[derive(Default)]
@@ -91,6 +196,11 @@ pub struct Options {
     pub layout: tsuki_sdk::timing_feed::StatsLayout,
     pub timing_file: Option<std::path::PathBuf>,
     pub trace_dir: Option<std::path::PathBuf>,
+    #[cfg(windows)]
+    pub hosted_pointer: Option<[u8; 8]>,
+    pub placement: Option<crate::video::Placement>,
+    pub launch_action: Option<crate::plugins::launch::Request>,
+    pub require_local_audio: Option<&'static str>,
     pub library_host: Option<String>,
     pub resume_requested: Option<bool>,
     pub verify_rgb: bool,
@@ -125,9 +235,9 @@ impl Options {
             providers,
             #[cfg(linux_pyrowave)]
             verify_rgb: self.verify_rgb,
-            // A launcher pipe also manages child lifetime on Linux. Only the
-            // Windows handoff defers showing the viewer until connection.
-            hide_until_connected: cfg!(windows) && self.launcher_handoff,
+            // The launcher keeps the progress screen until the viewer takes focus.
+            hide_until_connected: defer_viewer(self.launcher_handoff),
+            placement: self.placement.clone(),
             #[cfg(sdl_presenter)]
             repair_tolerance_us: self.repair_tolerance_us,
             vrr: self.vrr,
@@ -192,6 +302,8 @@ pub fn stream(
     #[cfg(sdl_controllers)]
     let controllers = Factory::<Controllers>::select(&mut preferences)?;
     let desktop_mappers = Factories::<Desktop>::select(&mut preferences)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    let allow_local = providers.local_supported(profile);
     let output = options.video_output(mode, providers);
     let mut reveal_on_connect = output.hide_until_connected;
     #[cfg(sdl_controllers)]
@@ -213,6 +325,8 @@ pub fn stream(
                 );
         }
         let desktop = session.desktop();
+        #[cfg(windows)]
+        desktop.set_hosted(options.hosted_pointer);
         playback.capture(desktop.clone(), options.desktop, desktop_mappers)?;
         playback.show_stats = options.stats;
         if options.overlay {
@@ -226,9 +340,14 @@ pub fn stream(
             println!("[rgb] Verifying three rotating bars at 36%, 50%, 64% x and 52% y");
         }
         let mut output_guard = session.open_outputs(&options);
+        if let Some(reason) = options.require_local_audio
+            && output_guard.as_ref().is_some_and(|o| o.host_fallback())
+        {
+            return Err(reason.into());
+        }
         // Keep the launcher in front until the transport is connected. Only
         // a real preflight warning gets the reference 3.5s reading interval.
-        if reveal_on_connect {
+        if cfg!(windows) && reveal_on_connect {
             let mut warned = false;
             let (vrr, ullm) = if let Some(hz) = playback.ullm_rate_limit_hz()
                 && !playback.composition_active()
@@ -315,7 +434,11 @@ pub fn stream(
         #[cfg(not(sdl_controllers))]
         let (pad_intent, pads) = (options.pad, crate::input::LaunchPads::default());
         let cancellation = Cancellation::default();
-        let progress = ConnectionProgress::default();
+        let progress = ConnectionProgress {
+            #[cfg(any(windows, target_os = "linux"))]
+            allow_local,
+            ..Default::default()
+        };
         *INGRESS.lock().expect("queue lock") = Some(Queue::default());
         #[cfg(linux_pyrowave)]
         WAKE_ON_HEADER.store(playback.packet_header().is_some(), Ordering::Release);
@@ -342,6 +465,8 @@ pub fn stream(
             let mut injected_at = None;
             let mut last_stage = 0;
             playback.enable_input_overlap();
+            #[cfg(any(windows, target_os = "linux"))]
+            let mut local = None;
             let outcome = loop {
                 if let Some(report) = plan.stage {
                     report(&mut last_stage);
@@ -373,7 +498,8 @@ pub fn stream(
                     break Err(e);
                 }
                 #[cfg(sdl_controllers)]
-                if let Some((at, report)) = desktop.take_feedback().or(wire::take_feedback())
+                if pad_capture.feedback_ready()
+                    && let Some((at, report)) = desktop.take_feedback().or(wire::take_feedback())
                     && desktop.live()
                     && playback.input_focused()
                 {
@@ -392,7 +518,10 @@ pub fn stream(
                 if let Some(guard) = output_guard.as_mut() {
                     guard.update(muted, since_started);
                 }
-                if reveal_on_connect && since_started.is_some() {
+                if reveal_on_connect
+                    && since_started.is_some()
+                    && viewer_ready(playback.stats.presented)
+                {
                     // The launcher hides on this message. Raise the viewer first
                     // so Windows doesn't transfer focus to an unrelated window
                     // and suppress foreground-only gamepad input.
@@ -400,7 +529,7 @@ pub fn stream(
                     println!("live media connection started");
                     reveal_on_connect = false;
                 }
-                if since_started.is_none() && requested.elapsed() >= START_BUDGET {
+                if since_started.is_none() && progress.startup_expired(requested, Instant::now()) {
                     break Err("live media startup deadline exceeded".into());
                 }
                 if since_started.is_some_and(|elapsed| elapsed >= FIRST_VIDEO_BUDGET)
@@ -412,6 +541,41 @@ pub fn stream(
                     && playback.recovering()
                 {
                     break Err("software IDR recovery deadline exceeded".into());
+                }
+                #[cfg(any(windows, target_os = "linux"))]
+                // DXGI must open the broker's texture before the seat commits PLAY.
+                if cfg!(windows) || since_started.is_some() {
+                    if local.is_none() {
+                        local = progress.local.lock().unwrap().take();
+                    }
+                    if playback.stats.units != 0 {
+                        // The host qualified encoded fallback for this session.
+                        local = None;
+                    }
+                    if let Some(channel) = &mut local {
+                        match channel.pump(playback) {
+                            Ok(true) => {
+                                if let Some(queue) = INGRESS.lock().unwrap().as_mut() {
+                                    queue.local_picture = Some(Instant::now());
+                                }
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(error)
+                                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                    matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::UnexpectedEof
+                                            | std::io::ErrorKind::ConnectionReset
+                                    )
+                                }) =>
+                            {
+                                // The host may have selected encoded fallback during PLAY.
+                                local = None;
+                            }
+                            Err(error) => break Err(error),
+                        }
+                    }
                 }
                 // Wake on arrival; the timeout only bounds input/UI service when idle.
                 if let Err(e) = playback.service_handoff() {
@@ -438,22 +602,34 @@ pub fn stream(
                 let timeout = if waiting {
                     Duration::ZERO
                 } else {
-                    playback.idle_timeout(POLL)
+                    #[cfg(any(windows, target_os = "linux"))]
+                    let poll = if local.is_some() {
+                        Duration::from_millis(1)
+                    } else {
+                        POLL
+                    };
+                    #[cfg(not(any(windows, target_os = "linux")))]
+                    let poll = POLL;
+                    playback.idle_timeout(poll)
                 };
                 // Keep plugin calls outside the ingress lock.
+                let early = playback.take_predecoded();
                 let horizon_us = playback.queue_horizon_us();
                 let (mut guard, _) = VIDEO_AVAILABLE
                     .wait_timeout_while(INGRESS.lock().expect("queue lock"), timeout, |q| {
-                        q.as_ref().is_some_and(Queue::empty)
+                        early.is_none()
+                            && q.as_ref().is_some_and(Queue::empty)
                             && (header.is_none() || header == playback.packet_header())
                     })
                     .expect("queue wait");
-                let unit = guard.as_mut().and_then(|q| {
-                    q.pop_for_playback(
-                        cfg!(target_os = "linux") && playback.composition_active(),
-                        mode.fps,
-                        horizon_us,
-                    )
+                let unit = early.or_else(|| {
+                    guard.as_mut().and_then(|q| {
+                        q.pop_for_playback(
+                            cfg!(target_os = "linux") && playback.composition_active(),
+                            mode.fps,
+                            horizon_us,
+                        )
+                    })
                 });
                 if let Some(q) = guard.as_ref() {
                     q.observe();
@@ -615,6 +791,61 @@ mod tests {
     // common-c allows only one active connection in this process.
     pub(super) static TRANSPORT: Mutex<()> = Mutex::new(());
 
+    #[cfg(linux_pyrowave)]
+    #[test]
+    fn decode_window_wakes_on_picture_or_gate_and_forgets_previous_arrivals() {
+        let window = decode_window::Window::new();
+        window.arm();
+        window.arrived();
+        assert!(window.wait(Duration::ZERO)); // arrived while polling input
+        window.close();
+        window.arrived();
+        assert!(!window.wait(Duration::ZERO)); // late packet, gate is closed
+        window.arm();
+        assert!(!window.wait(Duration::ZERO));
+        thread::scope(|scope| {
+            scope.spawn(|| window.arrived());
+            assert!(window.wait(Duration::from_secs(1)));
+        });
+        window.arm();
+        thread::scope(|scope| {
+            scope.spawn(|| window.close());
+            assert!(!window.wait(Duration::from_secs(1)));
+        });
+    }
+
+    #[cfg(linux_pyrowave)]
+    #[test]
+    fn live_ingress_wakes_one_early_decode_without_consuming_the_picture_twice() {
+        let _transport = TRANSPORT.lock().unwrap();
+        let window = &decode_window::SUCCESSOR;
+        *INGRESS.lock().unwrap() = Some(Queue::default());
+        window.arm();
+        assert!(take_video_successor(41, 25_000).is_none());
+        assert!(StreamIo::ingest(1, true, 1, || Some(AccessUnit {
+            sequence: 42,
+            rtp: 900,
+            data: vec![1],
+            pyro_packets: vec![Default::default()],
+            critical_packets: 0,
+            idr: true,
+            source_us: 0,
+            receive_us: 10,
+            reassembled_us: 20,
+            capture_host_us: 0,
+            modeled_lead_us: 0,
+            hdr: false,
+            full_range: false,
+            mastering: None,
+            arrived: Instant::now(),
+        })));
+        assert!(window.wait(Duration::ZERO));
+        assert_eq!(take_video_successor(41, 25_000).unwrap().1.sequence, 42);
+        assert!(take_video_successor(41, 25_000).is_none());
+        window.close();
+        assert!(INGRESS.lock().unwrap().take().unwrap().empty());
+    }
+
     #[test]
     fn warns_for_the_unavailable_feature_without_mislabeling_the_fallback() {
         let codes = |vrr, ullm, active_vrr, comp| {
@@ -648,7 +879,25 @@ mod tests {
     }
 
     #[test]
-    fn only_windows_launcher_handoff_defers_viewer_visibility() {
+    fn slow_desktop_admission_does_not_consume_the_media_deadline() {
+        let progress = ConnectionProgress::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(progress.startup_expired(start, at(30)));
+        progress
+            .allow_startup(start, Duration::from_secs(85))
+            .unwrap();
+        assert!(!progress.startup_expired(start, at(31)));
+        assert!(progress.startup_expired(start, at(85)));
+        progress.allow_startup(at(31), START_BUDGET).unwrap();
+        assert!(!progress.startup_expired(start, at(60)));
+        assert!(progress.startup_expired(start, at(61)));
+    }
+
+    #[test]
+    fn launcher_handoff_defers_viewer_visibility() {
+        assert_eq!(viewer_ready(0), !cfg!(target_os = "macos"));
+        assert!(viewer_ready(1));
         for launcher_handoff in [false, true] {
             let options = Options {
                 launcher_handoff,
@@ -657,7 +906,7 @@ mod tests {
             let output = options.video_output(Default::default(), Default::default());
             assert_eq!(
                 output.hide_until_connected,
-                cfg!(windows) && launcher_handoff
+                cfg!(any(windows, target_os = "macos", target_os = "linux")) && launcher_handoff
             );
         }
     }
@@ -730,6 +979,14 @@ mod tests {
     }
 
     fn start_loopback(url: &CStr, version: &CStr, announce: &[Attribute]) -> c_int {
+        let transport = TransportPlan::prepare(
+            version.to_str().unwrap(),
+            crate::video::Profile::H264,
+            [true; 7],
+            false,
+            false,
+        )
+        .unwrap();
         ConnectRequest {
             address: c"127.0.0.1",
             version,
@@ -740,7 +997,7 @@ mod tests {
             key: [0; 16],
             iv: [0; 16],
             profile: crate::video::Profile::H264,
-            audio: 0,
+            transport,
             surround: (3 << 16) | 2,
             bitrate: 8000,
             width: 1280,
@@ -748,7 +1005,6 @@ mod tests {
             fps: 60,
             pace: 0,
             attributes: announce,
-            enhanced: true,
         }
         .connect()
     }

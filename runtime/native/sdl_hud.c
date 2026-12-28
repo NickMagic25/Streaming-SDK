@@ -32,6 +32,7 @@ typedef struct {
     uint64_t swaps, presented;
     uint64_t matched_swaps, matched, accepted, worst_us;
     M7StreamStats previous;
+    M7RemoteStats remote;
     // Rasterize each ModeSeven glyph only once. Numeric refreshes must not
     // run hundreds of FreeType loads on the presentation thread.
     uint32_t glyph[128][STEP][20];
@@ -260,6 +261,8 @@ int ml_sdl_hud_draw(SdlHud *h, SDL_Renderer *renderer, uint64_t now,
     if (!h->area.w || now >= h->refresh) {
         M7StreamStats stats;
         ml_stats_read(now, &stats);
+        M7RemoteStats remote;
+        ml_stats_remote_read(now, &remote);
         M7PolicyStats policy = {0};
         M7PacingScore score = {0};
         int32_t flip = -1;
@@ -276,9 +279,10 @@ int ml_sdl_hud_draw(SdlHud *h, SDL_Renderer *renderer, uint64_t now,
             h->matched_swaps != display.matched_swaps || h->matched != score.matched ||
             h->accepted != score.accepted || h->worst_us != score.worst_us ||
             memcmp(&stats, &h->previous, sizeof stats) ||
+            memcmp(&remote, &h->remote, sizeof remote) ||
             strcmp(compact.policy,h->compact.policy) || strcmp(compact.latency,h->compact.latency)) {
             M7StreamLines lines;
-            m7_stream_layout(&lines, &stats, width, height, fps, codec, policy.active && policy.goal_ppm);
+            m7_stream_layout(&lines, &stats, &remote, width, height, fps, codec, policy.active && policy.goal_ppm);
             h->matched = score.matched;
             h->accepted = score.accepted;
             h->worst_us = score.worst_us;
@@ -325,7 +329,7 @@ int ml_sdl_hud_draw(SdlHud *h, SDL_Renderer *renderer, uint64_t now,
             if (replay && !fixed && policy.active && policy.goal_ppm && score.window_us)
                 append_replay_score(&lines, &score);
             h->compact = compact;
-            if (!m7_hud_present(h->format,&stats,width,height,fps,codec,&lines,&compact)) {
+            if (!m7_hud_present(h->format,&stats,&remote,width,height,fps,codec,&lines,&compact)) {
                 fprintf(stderr,"[stats] Invalid HUD output, using bundled text for this session\n");
                 h->format = NULL;
             }
@@ -335,6 +339,7 @@ int ml_sdl_hud_draw(SdlHud *h, SDL_Renderer *renderer, uint64_t now,
             HudRows rows = arrange(h,&lines,&compact,&snapshot);
             if (raster(h, &rows)) return -1;
             h->previous = stats;
+            h->remote = remote;
         }
         h->refresh = now + 250000;
     }

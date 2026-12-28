@@ -56,29 +56,7 @@ pub(crate) fn select(prefs: &mut Preferences) -> Result<Box<dyn HostProvider>> {
 }
 
 pub(crate) fn host_operation(name: &str) -> bool {
-    matches!(
-        name,
-        "probe"
-            | "pair"
-            | "ui-pair-v1"
-            | "ui-status-v1"
-            | "discover"
-            | "test-network"
-            | "sleep"
-            | "quit"
-            | "ui-quit-session-v1"
-            | "list-apps"
-            | "ui-cover-v1"
-            | "ui-cover-v2"
-            | "ui-library-v1"
-            | "ui-library-v2"
-            | "ui-library-v3"
-            | "list"
-            | "resume-status"
-            | "ui-operation-v1"
-            | "ui-transfer-v1"
-            | "ui-calibration-v1"
-    )
+    crate::plugins::sdk_worker::host::known_command(name)
 }
 
 pub(crate) fn command(args: &[&str]) -> Result<()> {
@@ -142,7 +120,7 @@ impl StreamIo<'_> {
             println!("ui-plugins {}", serde_json::to_string(active)?);
         }
         *self.progress.started.lock().expect("start lock") = Some(Instant::now());
-        if self.video.is_none() || !(cfg!(windows) && self.launcher_plugins.is_some()) {
+        if self.video.is_none() || !super::defer_viewer(self.launcher_plugins.is_some()) {
             println!("live media connection started");
         }
         Ok(capture)
@@ -191,6 +169,8 @@ impl StreamIo<'_> {
         q.push(unit);
         q.observe();
         drop(guard);
+        #[cfg(linux_pyrowave)]
+        decode_window::SUCCESSOR.arrived();
         VIDEO_AVAILABLE.notify_one();
         true
     }

@@ -1,8 +1,13 @@
 //! Session-local video layers. No plugin owns transport or pairing state.
 use super::*;
+use crate::plugins::sdk_worker::{Builtin, grayscale, renderer};
 use sdl3::{render::TextureCreator, video::WindowContext};
 
 pub(super) trait PostProcess {
+    #[cfg(windows)]
+    fn dxgi_desaturation(&self) -> Option<u8> {
+        None
+    }
     fn apply(&mut self, frame: &mut Frame) -> Result<()>;
     fn can_redraw(&self) -> bool {
         false
@@ -26,7 +31,11 @@ pub(super) trait PostProcess {
     }
 }
 
-pub(super) struct Grayscale(u32);
+pub(super) struct Grayscale {
+    table: Box<crate::plugins::LumaLut>,
+    uniform: Option<u8>,
+    strength: u8,
+}
 crate::plugins::builtin!(
     Grayscale,
     "grayscale",
@@ -52,40 +61,58 @@ impl Grayscale {
         prefs: &mut crate::plugins::packaged::Preferences,
     ) -> Result<Self> {
         let config = prefs.linked(Self::MODULE)?;
-        Ok(Self(
-            config["strength"]
-                .as_u64()
-                .ok_or("invalid grayscale strength")? as u32,
-        ))
+        let strength = config["strength"]
+            .as_u64()
+            .ok_or("invalid grayscale strength")?;
+        Self::new(strength.try_into()?)
+    }
+
+    fn new(strength: u8) -> Result<Self> {
+        let mut worker = Builtin::new(Self::MODULE.id)?;
+        let tables = worker.request(&[strength], grayscale::TABLE_BYTES)?;
+        let table = Box::new(streaming_plugins::parse_lut(&tables)?);
+        // The Vulkan shader uses a linear desaturation coefficient. Sample
+        // the worker's transform 100 codes below neutral to get it exactly.
+        let coefficient = tables[128 - 100]
+            .checked_sub(128 - 100)
+            .ok_or("invalid grayscale coefficient")?;
+        if coefficient > 100 || coefficient != strength {
+            return Err("inconsistent grayscale transform".into());
+        }
+        let uniform = tables[..256]
+            .iter()
+            .all(|&v| v == tables[0])
+            .then_some(tables[0]);
+        Ok(Self {
+            table,
+            uniform,
+            strength: coefficient,
+        })
     }
 }
 
 impl PostProcess for Grayscale {
+    #[cfg(windows)]
+    fn dxgi_desaturation(&self) -> Option<u8> {
+        Some(self.strength)
+    }
     #[cfg(linux_pyrowave)]
     fn vulkan(&self, filters: &mut vulkan::Filters, _: Profile) -> bool {
-        filters.desaturate = self.0;
+        filters.desaturate = self.strength.into();
         true
     }
 
     fn apply(&mut self, frame: &mut Frame) -> Result<()> {
-        if self.0 == 0 {
+        if self.strength == 0 {
             return Ok(());
         }
-        let mix = |sample, neutral| ((100 - self.0) * sample + self.0 * neutral + 50) / 100;
-        if frame.2.ten() {
-            for uv in frame.0[frame.3.pixels() * 2..].as_chunks_mut::<2>().0 {
-                let sample = u16::from_le_bytes(*uv);
-                uv.copy_from_slice(&(mix(u32::from(sample), 512) as u16).to_le_bytes());
-            }
+        let ten = frame.2.ten();
+        let bytes = frame.3.pixels() * if ten { 2 } else { 1 };
+        let chroma = &mut frame.0[bytes..];
+        if !ten && let Some(value) = self.uniform {
+            chroma.fill(value);
         } else {
-            let chroma = &mut frame.0[frame.3.pixels()..];
-            if self.0 == 100 {
-                chroma.fill(128);
-            } else {
-                for uv in chroma {
-                    *uv = mix(u32::from(*uv), 128) as u8;
-                }
-            }
+            self.table.map_luma(chroma, ten);
         }
         Ok(())
     }
@@ -109,6 +136,22 @@ impl PostProcess for crate::plugins::LumaLut {
 // SDL feedback is optional. A future native presenter must own its own
 // swapchain and report correlated display feedback separately from submit.
 pub(super) trait Renderer {
+    #[cfg(windows)]
+    fn shared_texture(&mut self, _: &std::os::windows::io::OwnedHandle, _: u8) -> bool {
+        false
+    }
+    #[cfg(windows)]
+    fn acquire_shared(&mut self) -> bool {
+        false
+    }
+    #[cfg(windows)]
+    fn release_shared(&mut self) -> bool {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    fn local_target(&mut self) -> Option<&mut Option<local::Picture>> {
+        None
+    }
     fn composition_active(&self) -> bool {
         false
     }
@@ -213,9 +256,91 @@ pub(super) trait Renderer {
     fn toggle_overlay(&mut self);
     fn enable_feedback(&mut self);
     fn suspend_feedback(&mut self);
+    fn resize_feedback(&mut self) {
+        self.suspend_feedback();
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    fn fixture_feedback(&mut self) -> Option<wayland_lifecycle::State<'_>> {
+        None
+    }
     fn poll_feedback(&mut self);
 }
+/// The renderer selects its display path and passes in the worker. Only the
+/// viewer can touch the graphics objects. Reuse the validated plan until an
+/// input changes, with separate entries for real and generated pictures.
+pub(super) struct RenderPolicy {
+    worker: Builtin,
+    plans: [Option<([u8; 8], u8)>; 2],
+}
+
+#[derive(Default)]
+pub(super) struct PassInputs {
+    pub(super) verify: bool,
+    pub(super) repair: bool,
+    pub(super) feedback: bool,
+    pub(super) auto_feedback: bool,
+    pub(super) overlay: bool,
+    pub(super) stats: bool,
+}
+
+impl RenderPolicy {
+    pub(super) fn new(id: &'static str) -> Result<Self> {
+        Ok(Self {
+            worker: Builtin::new(id)?,
+            plans: [None; 2],
+        })
+    }
+
+    pub(super) fn query<const N: usize>(&mut self, input: &[u8]) -> Result<[u8; N]> {
+        self.worker
+            .request(input, N)?
+            .try_into()
+            .map_err(|_| "unexpected renderer policy reply".into())
+    }
+
+    pub(super) fn passes(&mut self, frame: &Frame, inputs: PassInputs) -> Result<u8> {
+        let PassInputs {
+            verify,
+            repair,
+            feedback,
+            auto_feedback,
+            overlay,
+            stats,
+        } = inputs;
+        let generated = frame.1.generated();
+        let key = [
+            renderer::FRAME,
+            generated.into(),
+            verify.into(),
+            repair.into(),
+            feedback.into(),
+            auto_feedback.into(),
+            overlay.into(),
+            stats.into(),
+        ];
+        let index = usize::from(generated);
+        if let Some((last, plan)) = self.plans[index]
+            && last == key
+        {
+            return Ok(plan);
+        }
+        let [plan] = self.query(&key)?;
+        let allowed = (u8::from(repair && !generated && !verify) * renderer::REPAIR)
+            | (u8::from(feedback && !auto_feedback) * renderer::GATE)
+            | (u8::from(overlay) * renderer::OVERLAY)
+            | (u8::from(stats) * renderer::STATS);
+        if plan & !allowed != 0 {
+            return Err("unavailable rendering pass".into());
+        }
+        self.plans[index] = Some((key, plan));
+        Ok(plan)
+    }
+}
+
 pub(super) struct SdlRenderer<'a> {
+    #[cfg(target_os = "linux")]
+    pub(super) local: Option<local::Picture>,
+    pub(super) policy: &'a mut RenderPolicy,
     pub(super) trace_sample: Option<crate::diagnostics::Sample>,
     #[cfg(sdl_presenter)]
     pub(super) scheduled: bool,
@@ -238,8 +363,10 @@ pub(super) struct SdlRenderer<'a> {
     pub(super) colour: SDL_Colorspace,
     pub(super) texture_colour: SDL_Colorspace,
     pub(super) feedback: Option<WaylandFeedback>,
+    pub(super) retired: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) readback: Option<Option<[u8; 32]>>,
 }
-#[cfg(not(windows))]
 crate::plugins::builtin!(
     SdlRenderer<'_>,
     "sdl-render",
@@ -270,6 +397,10 @@ impl Renderer for SdlRenderer<'_> {
         if let Some(direct) = &self.direct {
             direct.device_lost();
         }
+    }
+    #[cfg(target_os = "linux")]
+    fn local_target(&mut self) -> Option<&mut Option<local::Picture>> {
+        Some(&mut self.local)
     }
     fn start_trace(&mut self, _: &crate::diagnostics::Trace) {
         self.trace_sample = Some(Default::default());
@@ -374,6 +505,22 @@ impl Renderer for SdlRenderer<'_> {
         mut oracle: Option<&mut Oracle>,
     ) -> Result<Submission> {
         #[cfg(sdl_presenter)]
+        let (repair, auto_feedback, stats) =
+            (self.repair.is_some(), self.auto_feedback, self.hud.enabled);
+        #[cfg(not(sdl_presenter))]
+        let (repair, auto_feedback, stats) = (false, false, false);
+        let passes = self.policy.passes(
+            frame,
+            PassInputs {
+                verify: false,
+                repair,
+                feedback: self.feedback.is_some(),
+                auto_feedback,
+                overlay: self.overlay.enabled,
+                stats,
+            },
+        )?;
+        #[cfg(sdl_presenter)]
         let mut start = unsafe { ml_frame_clock() };
         if let Some(sample) = &mut self.trace_sample {
             *sample = frame.trace_sample(id);
@@ -413,7 +560,10 @@ impl Renderer for SdlRenderer<'_> {
         }
         // A generated picture has no source time, so FSR must not see it.
         #[cfg(sdl_presenter)]
-        let mut repair = self.repair.as_deref_mut().filter(|_| !frame.1.generated());
+        let mut repair = self
+            .repair
+            .as_deref_mut()
+            .filter(|_| passes & renderer::REPAIR != 0);
         #[cfg(sdl_presenter)]
         let reconstructed = repair.as_mut().is_some_and(|repair| {
             repair.prepare(frame, id, self.canvas.window(), self.adaptive, false)
@@ -436,16 +586,25 @@ impl Renderer for SdlRenderer<'_> {
         };
         // Draw only after both motion references have been captured.
         #[cfg(sdl_presenter)]
-        let top = self.hud.draw(self.canvas, self.feedback.as_ref());
+        let top = if passes & renderer::STATS != 0 {
+            self.hud.draw(self.canvas, self.feedback.as_ref())
+        } else {
+            0
+        };
         #[cfg(not(sdl_presenter))]
         let top = 0;
-        if let Err(e) = self.overlay.draw(self.canvas, top) {
+        if passes & renderer::OVERLAY != 0
+            && let Err(e) = self.overlay.draw(self.canvas, top, self.policy)
+        {
             eprintln!("[overlay] submit graph disabled: {e}; video continues");
             self.overlay.enabled = false;
         }
         #[cfg(sdl_presenter)]
         let present = {
-            let gate = self.feedback.as_ref().filter(|_| !self.auto_feedback);
+            let gate = self
+                .feedback
+                .as_ref()
+                .filter(|_| passes & renderer::GATE != 0);
             if gate.is_some() {
                 unsafe {
                     sdl3::sys::render::SDL_FlushRenderer(self.canvas.raw());
@@ -470,7 +629,25 @@ impl Renderer for SdlRenderer<'_> {
         }
         #[cfg(sdl_presenter)]
         let submit = unsafe { ml_frame_clock() };
+        #[cfg(target_os = "linux")]
+        if let Some(picture) = &mut self.local {
+            picture.finish(self.canvas)?;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(previous) = self.readback.as_mut() {
+            let image = self.canvas.read_pixels(None)?;
+            let hash = image.with_lock(openssl::sha::sha256);
+            let changed = previous.replace(hash).is_some_and(|last| last != hash);
+            println!(
+                "[test-wayland] replacement frame={id} changed={}",
+                u8::from(changed)
+            );
+        }
         self.canvas.present();
+        if let Some(f) = &self.feedback {
+            // SAFETY: borrow ends before the next window event or present.
+            unsafe { ml_feedback_after_present(f.0.as_ptr()) }
+        }
         #[cfg(sdl_surface)]
         if !drawn {
             unsafe { sdl_hud::ml_stats_render(ml_frame_clock(), frame.4, start, submit, 0, -1) };
@@ -513,13 +690,41 @@ impl Renderer for SdlRenderer<'_> {
         };
     }
     fn enable_feedback(&mut self) {
+        if self.retired {
+            println!("[wayland] retired timing requires an owned replacement");
+            return;
+        }
         WaylandFeedback::enable_logging(self.canvas.window(), &mut self.feedback);
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    fn fixture_feedback(&mut self) -> Option<wayland_lifecycle::State<'_>> {
+        Some(wayland_lifecycle::State {
+            tracker: &mut self.feedback,
+            retired: &mut self.retired,
+            readback: &mut self.readback,
+        })
+    }
+    fn resize_feedback(&mut self) {
+        #[cfg(sdl_presenter)]
+        self.hud.reset();
+        if let Some(f) = &self.feedback {
+            // SAFETY: the renderer owns the tracker for this SDL surface.
+            unsafe { ml_feedback_resize(f.0.as_ptr()) }
+        }
     }
     fn suspend_feedback(&mut self) {
         #[cfg(sdl_presenter)]
         self.hud.reset();
         if let Some(f) = &self.feedback {
+            // A hidden window can lose its Wayland role. End diagnostic
+            // correlation permanently. Scheduled trackers reset in place.
+            let diagnostic = unsafe { ml_feedback_diagnostic(f.0.as_ptr()) != 0 };
             unsafe { ml_feedback_suspend(f.0.as_ptr()) }
+            if diagnostic {
+                self.feedback = None;
+                self.retired = true;
+                println!("[wayland] feedback retired for this playback");
+            }
         }
     }
     fn poll_feedback(&mut self) {
@@ -539,25 +744,34 @@ impl Renderer for SdlRenderer<'_> {
 pub(super) struct SubmitGraph {
     pub(super) enabled: bool,
     last: Option<Instant>,
-    intervals: VecDeque<u8>,
+    scale: Option<renderer::GraphScale>,
+    intervals: Vec<u8>,
 }
 impl SubmitGraph {
-    pub(super) fn record(&mut self) -> Option<&[u8]> {
+    pub(super) fn record(&mut self, policy: &mut RenderPolicy) -> Result<Option<&[u8]>> {
         if !self.enabled {
-            return None;
+            return Ok(None);
         }
+        let scale = match &self.scale {
+            Some(scale) => scale,
+            None => {
+                let bytes = policy.query(&[renderer::GRAPH])?;
+                self.scale
+                    .insert(renderer::GraphScale::parse(bytes).ok_or("invalid submit graph scale")?)
+            }
+        };
         let now = Instant::now();
         if let Some(last) = self.last.replace(now) {
+            let elapsed = (now - last).as_micros().min(u128::from(u32::MAX)) as u32;
             if self.intervals.len() == 100 {
-                self.intervals.pop_front();
+                self.intervals.remove(0);
             }
-            self.intervals
-                .push_back((now - last).as_millis().min(64) as u8);
+            self.intervals.push(scale.height(elapsed));
         }
-        Some(self.intervals.make_contiguous())
+        Ok(Some(&self.intervals))
     }
-    fn draw(&mut self, c: &mut Canvas<Window>, top: i32) -> Result<()> {
-        let Some(intervals) = self.record() else {
+    fn draw(&mut self, c: &mut Canvas<Window>, top: i32, policy: &mut RenderPolicy) -> Result<()> {
+        let Some(intervals) = self.record(policy)? else {
             return Ok(());
         };
         let original = c.draw_color();
@@ -582,6 +796,73 @@ impl SubmitGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_policy_reuses_plans_only_for_matching_frame_and_pass_conditions() -> Result<()> {
+        let mut policy = RenderPolicy::new("core.sdl-render")?;
+        let mut frame = Frame(
+            Vec::new(),
+            FrameMeta::default(),
+            Profile::H264,
+            Mode::default(),
+            0,
+            None,
+        );
+        let options = || PassInputs {
+            repair: true,
+            feedback: true,
+            overlay: true,
+            ..Default::default()
+        };
+        let generated = renderer::GATE | renderer::OVERLAY;
+        assert_eq!(policy.passes(&frame, options())?, generated);
+        frame.1.reassembled_us = 1;
+        assert_eq!(
+            policy.passes(&frame, options())?,
+            generated | renderer::REPAIR
+        );
+        assert_eq!(
+            policy.passes(
+                &frame,
+                PassInputs {
+                    verify: true,
+                    auto_feedback: true,
+                    overlay: false,
+                    stats: true,
+                    ..options()
+                }
+            )?,
+            renderer::STATS
+        );
+        // A trusted display role is fixed for the session. Inject an
+        // incompatible one here to catch an unnecessary second worker call.
+        policy.worker = Builtin::new("core.grayscale")?;
+        frame.1.reassembled_us = 0;
+        assert_eq!(policy.passes(&frame, options())?, generated);
+        assert!(policy.passes(&frame, PassInputs::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn submit_graph_fetches_one_scale_and_keeps_the_latest_hundred_bars() {
+        let mut policy = RenderPolicy::new("core.sdl-render").unwrap();
+        let mut graph = SubmitGraph::default();
+        assert!(graph.record(&mut policy).unwrap().is_none());
+        assert!(graph.scale.is_none());
+        graph.enabled = true;
+        assert!(graph.record(&mut policy).unwrap().unwrap().is_empty());
+        // A second query would fail. DXGI doesn't implement the SDL graph.
+        let mut other = RenderPolicy::new("core.dxgi-render").unwrap();
+        graph.intervals.extend([1, 2]);
+        for _ in 0..99 {
+            graph.last = Some(Instant::now() - std::time::Duration::from_millis(100));
+            graph.record(&mut other).unwrap();
+        }
+        assert_eq!(graph.intervals.len(), 100);
+        assert_eq!(graph.intervals[0], 2);
+        assert_eq!(graph.intervals[1..], [64; 99]);
+    }
+
     #[test]
     fn grayscale_preserves_luma_and_neutralizes_both_planes() {
         let mut f = Frame(
@@ -592,7 +873,7 @@ mod tests {
             0,
             None,
         );
-        Grayscale(100).apply(&mut f).unwrap();
+        Grayscale::new(100).unwrap().apply(&mut f).unwrap();
         assert!(f.0[..LUMA_BYTES].iter().all(|&v| v == 19));
         assert!(f.0[LUMA_BYTES..].iter().all(|&v| v == 128));
     }
@@ -621,9 +902,9 @@ mod tests {
                 sample[0] = 42;
             }
             let original = f.0.clone();
-            Grayscale(0).apply(&mut f).unwrap();
+            Grayscale::new(0).unwrap().apply(&mut f).unwrap();
             assert_eq!(f.0, original);
-            Grayscale(50).apply(&mut f).unwrap();
+            Grayscale::new(50).unwrap().apply(&mut f).unwrap();
             let (y, uv) = f.0.split_at(mode.pixels() * depth);
             assert!(y.iter().all(|&v| v == 2));
             if profile.ten() {

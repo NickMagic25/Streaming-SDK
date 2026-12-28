@@ -17,7 +17,7 @@ impl Sink {
         let thread = thread::Builder::new()
             .name("audio-sink".into())
             .spawn(move || {
-                if let Err(error) = super::serve(ch, worker, reply) {
+                if let Err(error) = super::serve(ch, true, worker, reply) {
                     crate::incident::warn(
                         "audio.sink",
                         "Local audio worker failed",
