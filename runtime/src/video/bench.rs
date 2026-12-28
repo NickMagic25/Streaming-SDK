@@ -730,7 +730,11 @@ fn paced(o: &Options, clip: &mut Clip, signal: &AtomicBool) -> Result<Measured> 
     let creator = canvas.texture_creator();
     // F and X use the production planar upload, BT.709 limited for both clips.
     let mut tex = if kind.is_none() {
-        Some(picture_texture(&creator, o.mode)?)
+        Some(picture_texture(
+            &creator,
+            o.mode,
+            sdl3::sys::pixels::SDL_COLORSPACE_BT709_LIMITED,
+        )?)
     } else {
         None
     };
