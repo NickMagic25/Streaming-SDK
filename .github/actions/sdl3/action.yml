@@ -18,4 +18,6 @@ runs:
       run: |
         bash "$GITHUB_WORKSPACE/scripts/build-sdl3.sh" "$HOME/sdl3"
         echo "PKG_CONFIG_PATH=$HOME/sdl3/lib/pkgconfig" >> "$GITHUB_ENV"
-        echo "LD_LIBRARY_PATH=$HOME/sdl3/lib" >> "$GITHUB_ENV"
+        # Package checks clear LD_LIBRARY_PATH, so register it like a system library.
+        echo "$HOME/sdl3/lib" | sudo tee /etc/ld.so.conf.d/sdl3.conf
+        sudo ldconfig
