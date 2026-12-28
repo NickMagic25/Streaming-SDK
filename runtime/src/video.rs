@@ -831,12 +831,14 @@ impl Decoder {
         if let DecoderHandle::Linked(native, api) = self.handle {
             #[cfg(not(linked_decoder))]
             // SAFETY: the decoder is loaded with the process. The symbol has
-            // this one signature wherever it exists.
+            // this one signature wherever it exists. It reads the process's own
+            // decoder, never the handle of a decoder module.
             let linked = unsafe {
-                std::mem::transmute::<*mut c_void, Option<streaming_decode::Colour>>(libc::dlsym(
-                    libc::RTLD_DEFAULT,
-                    c"ml_decoder_colour".as_ptr(),
-                ))
+                std::ptr::fn_addr_eq(api.receive, LINKED.receive)
+                    .then(|| libc::dlsym(libc::RTLD_DEFAULT, c"ml_decoder_colour".as_ptr()))
+                    .and_then(|symbol| {
+                        std::mem::transmute::<*mut c_void, Option<streaming_decode::Colour>>(symbol)
+                    })
             };
             #[cfg(linked_decoder)]
             let linked = None;
