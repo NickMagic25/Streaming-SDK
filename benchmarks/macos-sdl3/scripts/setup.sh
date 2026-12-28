@@ -48,8 +48,8 @@ if [ ! -f "$B/clips/manifest.json" ]; then
 fi
 
 export OPENSSL_DIR="$prefix" OPENSSL_ROOT_DIR="$prefix" MACOSX_DEPLOYMENT_TARGET=13.0
-export PKG_CONFIG_PATH="$prefix/lib/pkgconfig" PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
-export RUSTFLAGS="-C link-arg=-Wl,-rpath,$prefix/lib"
+export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+export RUSTFLAGS="-C link-arg=-Wl,-rpath,@executable_path/../Frameworks"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$B/target}"
 export MISE_RUST_VERSION=1.100.1 MISE_CMAKE_VERSION=3.31.12
 if command -v mise >/dev/null 2>&1; then
@@ -58,6 +58,10 @@ else
   set -- cargo +1.100.1
 fi
 "$@" build --manifest-path "$repo/examples/client/Cargo.toml" --locked --release --features bench-metal-direct
-mkdir -p "$B/bin"
-cp "$CARGO_TARGET_DIR/release/standalone-client" "$B/bin/standalone-client"
-printf 'Player ready at %s\n' "$B/bin/standalone-client"
+# The media dylibs' install names reference ../Frameworks relative to the loader.
+mkdir -p "$B/app/MacOS" "$B/app/Frameworks"
+for lib in libSDL3 libavcodec.62 libavutil.60 libswscale.9 libssl.3 libcrypto.3 libopus.0; do
+  cp "$prefix/lib/$lib.dylib" "$B/app/Frameworks/"
+done
+cp "$CARGO_TARGET_DIR/release/standalone-client" "$B/app/MacOS/standalone-client"
+printf 'Player ready at %s\n' "$B/app/MacOS/standalone-client"

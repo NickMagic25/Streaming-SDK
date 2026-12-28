@@ -22,7 +22,7 @@ LIMITS = {
 }
 
 MEDIA_NAME = re.compile(r"(?:lib(?:avcodec|avutil|avformat|avfilter|avdevice|swscale|swresample|"
-                        r"opus|placebo|sdl|moltenvk|ssl|crypto)[\d_.-]*|sdl[23])", re.I)
+                        r"opus|placebo|sdl|moltenvk|ssl|crypto)[\d_.-]*(?:dylib|so)?|sdl[23](?:\.framework)?)", re.I)
 BASE_COLUMNS = (
     "release_late_ns", "backlog", "alloc_wall", "alloc_cpu", "memcpy_wall", "memcpy_cpu",
     "send_wall", "send_cpu", "receive_wall", "receive_cpu", "download_wall", "download_cpu",
@@ -42,13 +42,15 @@ def check_images(images, library_dir):
     sdl3 = []
     for image in images:
         parts = Path(image).parts
-        require(not any(re.match(r"(?:lib)?SDL2", part, re.I) for part in parts),
+        require(not any(re.match(r"(?:lib)?SDL2(?:[.\-_/]|$)", part, re.I) for part in parts),
                 f"SDL 2 loaded: {image}")
         if re.match(r"(?:lib)?SDL3(?:[.-]|$)", Path(image).name, re.I):
             sdl3.append(image)
-        if any(MEDIA_NAME.match(part) for part in parts):
-            require(Path(image).resolve().parent == prefix, f"media image outside pinned prefix: {image}")
-    require(len(sdl3) == 1, f"expected exactly one SDL 3 image, found {sdl3}")
+        if any(MEDIA_NAME.fullmatch(part) for part in parts):
+            require(image.startswith(("/usr/lib/", "/System/")) or Path(image).resolve().parent == prefix,
+                    f"media image outside pinned prefix: {image}")
+    require(len(sdl3) == 1 and Path(sdl3[0]).resolve().parent == prefix,
+            f"expected exactly one pinned SDL 3 image, found {sdl3}")
 
 
 def validate(run, variant, mode, frames, warmup, library_dir, capture=False):
@@ -120,6 +122,8 @@ def metrics(run):
     details = run["details"]
     first_due = details["first_due_ns"]
     fps = run["mode"][2]
+    warmup = run["warmup_frames"]
+    base = warmup * 1_000_000_000 // fps
     shown = [(i, row[2]) for i, row in enumerate(details["drawables"]) if row[2]]
     gaps = sorted((b - a) / 1e6 for (_, a), (_, b) in zip(shown, shown[1:]))
     indexes = [run["columns"].index(name) for name in ("draw_wall", "present_wall")]
@@ -130,7 +134,7 @@ def metrics(run):
         "cpu_ms_per_frame": cpu_per_frame,
         "cores": cores,
         "screen_latency_median_ms": statistics.median(
-            (t - first_due - i * 1_000_000_000 / fps) / 1e6 for i, t in shown),
+            (t - first_due - ((warmup + i) * 1_000_000_000 // fps - base)) / 1e6 for i, t in shown),
         "screen_gap_sd_ms": statistics.pstdev(gaps),
         "screen_gap_p99_ms": gaps[min(len(gaps) - 1, int(0.99 * len(gaps)))],
         "never_shown": run["frames"] - len(shown),

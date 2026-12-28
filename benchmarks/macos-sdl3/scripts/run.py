@@ -38,6 +38,10 @@ def sha(path):
     return digest.hexdigest()
 
 
+class DisplayBusy(Stop):
+    pass
+
+
 class Monitor:
     def __init__(self):
         self.cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
@@ -82,11 +86,16 @@ class Monitor:
 
 
 @contextlib.contextmanager
-def directory_lock(path):
-    try:
-        path.mkdir()
-    except FileExistsError as error:
-        raise Stop(f"lock is already held: {path}") from error
+def directory_lock(path, wait=0):
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            path.mkdir()
+            break
+        except FileExistsError as error:
+            if time.monotonic() >= deadline:
+                raise DisplayBusy(f"lock is already held: {path}") from error
+            time.sleep(0.25)
     try:
         yield
     finally:
@@ -123,11 +132,15 @@ def player_run(args, monitor, plan, path, mode, variant, frames, warmup, *, pixe
     status_file = path.with_suffix(".status.json")
     write_json(status_file, {"valid": False, "reason": "interrupted or still running", "command": cmd})
     if not args.smoke:
-        monitor.wait_idle()
+        try:
+            monitor.wait_idle()
+        except (Stop, subprocess.SubprocessError) as error:
+            write_json(status_file, {"valid": False, "reason": str(error), "command": cmd})
+            raise
     returncode = None
     reason = ""
     try:
-        with directory_lock(args.display_lock):
+        with directory_lock(args.display_lock, wait=300):
             monitor.check_display()
             deadline = time.monotonic() + 30 + (frames + warmup) / fps
             with path.with_suffix(".log").open("w") as log:
@@ -153,6 +166,9 @@ def player_run(args, monitor, plan, path, mode, variant, frames, warmup, *, pixe
         else:
             report = json.loads(raw.read_text())
             validate(report, variant, mode, frames, warmup, plan["library_dir"], capture=pixels)
+    except DisplayBusy as error:
+        write_json(status_file, {"valid": False, "reason": str(error), "command": cmd})
+        raise
     except (Stop, subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError, IndexError) as error:
         reason = str(error)
     write_json(status_file, {"valid": not reason, "reason": reason, "command": cmd, "exit": returncode})
@@ -278,8 +294,8 @@ def execute(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--player", type=Path, default=WORK / "bin/standalone-client")
-    parser.add_argument("--library-dir", type=Path, default=WORK / "deps/lib")
+    parser.add_argument("--player", type=Path, default=WORK / "app/MacOS/standalone-client")
+    parser.add_argument("--library-dir", type=Path, default=WORK / "app/Frameworks")
     parser.add_argument("--results", type=Path)
     parser.add_argument("--display-lock", type=Path, default=WORK / "display.lock")
     parser.add_argument("--seed", type=int, default=7)

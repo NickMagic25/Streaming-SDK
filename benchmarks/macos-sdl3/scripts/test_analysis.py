@@ -4,7 +4,7 @@ import unittest
 import analysis as a
 
 
-LIB = "/pinned/lib"
+LIB = "/sdl3poc/pinned/lib"
 
 
 def fixture():
@@ -21,7 +21,7 @@ def fixture():
         "usage_start": {"at_ns": 99_000_000, "player": {"pid": 42, "user_ticks": 1, "system_ticks": 5}},
         "usage_end": {"at_ns": 139_000_000, "player": {"pid": 42, "user_ticks": 2_000_001, "system_ticks": 5}},
         "columns": columns, "rows": [list(row) for _ in range(4)],
-        "images": ["/pinned/lib/libSDL3.dylib", "/pinned/lib/libavcodec.62.dylib", "/usr/lib/libSystem.B.dylib"],
+        "images": ["/sdl3poc/pinned/lib/libSDL3.dylib", "/sdl3poc/pinned/lib/libavcodec.62.dylib", "/usr/lib/libSystem.B.dylib", "/usr/lib/libcrypto.46.dylib"],
         "details": {
             "renderer": "metal", "video_driver": "cocoa", "sdl_version": 3_004_012, "fallbacks": 0,
             "hardware_frames": 4, "geometry_changes": 0, "hidden_frames": 0,
@@ -63,7 +63,7 @@ class RawRuns(unittest.TestCase):
             ("fallback", lambda r: r["details"].update(fallbacks=1)),
             ("wrong pacing", lambda r: r["pacing"].update(hold_us=5300)),
             ("owners live", lambda r: r["details"]["direct"].update(live_after_drain=1)),
-            ("SDL 2", lambda r: r["images"].append("/pinned/lib/libSDL2-2.0.0.dylib")),
+            ("SDL 2", lambda r: r["images"].append("/sdl3poc/pinned/lib/libSDL2-2.0.0.dylib")),
             ("outside pinned", lambda r: r["images"].append("/opt/homebrew/Cellar/ffmpeg/x/lib/libswscale.9.dylib")),
             ("incomplete run", lambda r: r.update(submitted=3)),
             ("too few on-screen", lambda r: [row.__setitem__(2, 0) for row in r["details"]["drawables"]]),

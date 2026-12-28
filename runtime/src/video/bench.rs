@@ -391,13 +391,14 @@ fn schedule(o: &Options) -> Result<()> {
     }
 }
 
+#[cfg(feature = "bench-metal-direct")]
 #[repr(C)]
 struct Colour {
     matrix: i32,
     full_range: i32,
 }
 
-type ImportFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const Colour) -> i32;
+type ImportFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> i32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -456,15 +457,12 @@ unsafe extern "C" {
         linear: i32,
         out: *mut *mut c_void,
     ) -> i32;
-    fn ml_surface_import(ctx: *mut c_void, pixel: *mut c_void, colour: *const Colour) -> i32;
-    fn ml_surface_draw(
-        ctx: *mut c_void,
-        r: *mut raw::SDL_Renderer,
-        dst: *const sdl3::sys::rect::SDL_FRect,
-    ) -> i32;
+    fn ml_surface_import(ctx: *mut c_void, pixel: *mut c_void, colour: *const c_void) -> i32;
+    fn ml_surface_draw(ctx: *mut c_void, r: *mut raw::SDL_Renderer, dst: *const c_void) -> i32;
     fn ml_surface_close(ctx: *mut c_void);
     fn ml_surface_counts(out: *mut SurfaceCounts);
     fn ml_surface_drain(timeout_ms: u32) -> u64;
+    fn CVPixelBufferGetPixelFormatType(pixel: *mut c_void) -> u32;
 }
 
 #[cfg(feature = "bench-metal-direct")]
@@ -481,7 +479,6 @@ unsafe extern "C" {
     fn ml_metal_close(ctx: *mut c_void);
     fn ml_metal_counts(out: *mut MetalCounts);
     fn ml_metal_drain(timeout_ms: u32) -> u64;
-    fn ml_metal_pixel_format(ctx: *mut c_void) -> u32;
 }
 
 #[derive(Clone, Copy)]
@@ -495,6 +492,7 @@ struct Direct {
     kind: DirectKind,
     ptr: *mut c_void,
     import_time: [u64; 2],
+    pixel_format: u32,
 }
 
 fn fallback(reason: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
@@ -509,9 +507,12 @@ fn delta(begin: [u64; 2]) -> [u64; 2] {
     [end[0] - begin[0], end[1] - begin[1]]
 }
 
-unsafe extern "C" fn import(ctx: *mut c_void, pixel: *mut c_void, colour: *const Colour) -> i32 {
+unsafe extern "C" fn import(ctx: *mut c_void, pixel: *mut c_void, colour: *const c_void) -> i32 {
     // SAFETY: called synchronously by the linked decoder with live arguments.
     let direct = unsafe { &mut *ctx.cast::<Direct>() };
+    if direct.pixel_format == 0 {
+        direct.pixel_format = unsafe { CVPixelBufferGetPixelFormatType(pixel) };
+    }
     let begin = now();
     let status = unsafe {
         match direct.kind {
@@ -519,8 +520,9 @@ unsafe extern "C" fn import(ctx: *mut c_void, pixel: *mut c_void, colour: *const
             #[cfg(feature = "bench-metal-direct")]
             DirectKind::Metal => {
                 // PR #2's reference shader implements BT.709 only.
-                if matches!((*colour).matrix, 1 | 2) {
-                    ml_metal_import(direct.ptr, pixel, (*colour).full_range)
+                let colour = &*colour.cast::<Colour>();
+                if matches!(colour.matrix, 1 | 2) {
+                    ml_metal_import(direct.ptr, pixel, colour.full_range)
                 } else {
                     -16
                 }
@@ -552,6 +554,7 @@ impl Direct {
             kind,
             ptr,
             import_time: [0; 2],
+            pixel_format: 0,
         })
     }
 
@@ -583,7 +586,11 @@ impl Direct {
     fn draw(&self, canvas: &Canvas<Window>, dst: FRect) -> Result<()> {
         let status = unsafe {
             match self.kind {
-                DirectKind::Sdl => ml_surface_draw(self.ptr, canvas.raw(), &dst.to_ll()),
+                DirectKind::Sdl => ml_surface_draw(
+                    self.ptr,
+                    canvas.raw(),
+                    std::ptr::from_ref(&dst.to_ll()).cast(),
+                ),
                 #[cfg(feature = "bench-metal-direct")]
                 DirectKind::Metal => ml_metal_draw(
                     self.ptr,
@@ -640,15 +647,6 @@ impl Direct {
             }
         }
     }
-
-    fn pixel_format(&self) -> u32 {
-        match self.kind {
-            // Both pinned clips are NV12, BT.709 limited (420v).
-            DirectKind::Sdl => u32::from_be_bytes(*b"420v"),
-            #[cfg(feature = "bench-metal-direct")]
-            DirectKind::Metal => unsafe { ml_metal_pixel_format(self.ptr) },
-        }
-    }
 }
 
 impl Drop for Direct {
@@ -669,7 +667,7 @@ fn direct_details(
     session: SurfaceCounts,
     live: u64,
     drain_ms: f64,
-    pixel_format: u32,
+    pixel_format: String,
 ) -> Value {
     json!({
         "imports": after.imported - before.imported,
@@ -883,7 +881,7 @@ fn paced(o: &Options, clip: &mut Clip, signal: &AtomicBool) -> Result<Measured> 
     let mode = display.get_current_display_mode()?;
     let mut extra = json!({
         "renderer": "metal", "video_driver": video.current_video_driver(),
-        "sdl_version": unsafe { sdl3::sys::version::SDL_GetVersion() },
+        "sdl_version": sdl3::sys::version::SDL_GetVersion(),
         "output_size": geometry, "destination": destination,
         "display": {"index": display.to_ll().0, "width": mode.w, "height": mode.h, "refresh": mode.refresh_rate},
         "window_flags_start": flags_start, "window_flags_end": flags_end,
@@ -895,7 +893,12 @@ fn paced(o: &Options, clip: &mut Clip, signal: &AtomicBool) -> Result<Measured> 
         "metal_direct": if o.variant == "M" { "required" } else { "off" },
     });
     if let Some(((direct, kind), after)) = direct.zip(kind).zip(direct_after) {
-        let pixel_format = direct.pixel_format();
+        let pixel_format: String = direct
+            .pixel_format
+            .to_be_bytes()
+            .into_iter()
+            .map(char::from)
+            .collect();
         drop(direct);
         drop(tex);
         drop(creator);
