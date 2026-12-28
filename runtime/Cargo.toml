@@ -7,9 +7,6 @@ publish = false
 [features]
 default = ["multiseat"]
 multiseat = ["dep:moonlight-multiseat"]
-# The macOS `bench-video` command, and its reference Metal renderer.
-bench = []
-bench-metal-direct = ["bench"]
 
 [dependencies]
 qrcode = { version = "0.14.1", default-features = false }

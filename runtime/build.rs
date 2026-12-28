@@ -185,15 +185,6 @@ fn main() {
         println!("cargo:rustc-cfg=sdl_surface");
         let mut surface = cc::Build::new();
         surface.file("native/sdl_surface.m");
-        for (feature, file) in [
-            ("BENCH", "native/bench_present.m"),
-            ("BENCH_METAL_DIRECT", "native/bench_metal_direct.m"),
-        ] {
-            if env::var_os(format!("CARGO_FEATURE_{feature}")).is_some() && Path::new(file).exists()
-            {
-                surface.file(file);
-            }
-        }
         surface
             .flag("-fobjc-arc")
             .includes(sdl_includes(true).unwrap())

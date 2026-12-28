@@ -6,10 +6,6 @@ publish = false
 
 [workspace]
 
-[features]
-bench = ["streaming-abi/bench"]
-bench-metal-direct = ["bench", "streaming-abi/bench-metal-direct"]
-
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

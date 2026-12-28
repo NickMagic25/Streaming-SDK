@@ -148,7 +148,7 @@ fn backend_main() -> ExitCode {
     CLI.store(true, Ordering::Relaxed);
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        // Tests and benchmarks tell this apart from an ordinary failure. The
+        // Tests tell this apart from an ordinary failure. The
         // embedding ABI reports success or failure only, so exit here.
         #[cfg(sdl_surface)]
         Err(error) if error.is::<video::ZeroCopyRequired>() => {
@@ -348,10 +348,6 @@ fn run() -> control::Result<()> {
                 trace_dir,
                 timing_file,
             )?;
-        }
-        #[cfg(all(feature = "bench", target_os = "macos"))]
-        ["bench-video", path, flags @ ..] => {
-            video::bench::run(Path::new(path), flags, &interrupt()?)?;
         }
         ["video-fixture", path, flags @ ..] => {
             let (request, selection) = FixtureOptions::cli(flags)?;

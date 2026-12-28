@@ -12,8 +12,6 @@ default = ["managers", "multiseat"]
 # Make launch policy optional without pulling the player into host-only builds.
 multiseat = ["streaming-client?/multiseat"]
 client = ["dep:streaming-client", "dep:streaming-plugins"]
-bench = ["client", "streaming-client/bench"]
-bench-metal-direct = ["bench", "streaming-client/bench-metal-direct"]
 managers = ["host-managers", "viewer-managers"]
 host-managers = ["dep:streaming-host-plugins", "dep:rusqlite", "streaming-host-plugins/amaterasu-protected-state"]
 viewer-managers = ["dep:roxmltree", "dep:streaming-plugins", "streaming-plugins/owned-descriptors"]
