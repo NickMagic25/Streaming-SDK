@@ -3,7 +3,7 @@
 use sdl3::sys::{rect::SDL_FRect, render::SDL_Renderer};
 use std::{
     ffi::{CStr, c_char, c_void},
-    sync::atomic::{AtomicPtr, Ordering},
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 
 pub const OK: i32 = 0;
@@ -227,6 +227,43 @@ impl Drop for Swizzle {
 fn original(slot: &AtomicPtr<c_void>) -> Get {
     // SAFETY: stored from a method with this signature before the hook ran.
     unsafe { std::mem::transmute::<*mut c_void, Get>(slot.load(Ordering::SeqCst)) }
+}
+
+static NEXT_DRAWABLE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static NILS: AtomicUsize = AtomicUsize::new(0);
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn next_drawable(layer: *mut c_void, sel: *const c_void) -> *mut c_void {
+    ASKED.fetch_add(1, Ordering::SeqCst);
+    // Only the render thread asks.
+    let nils = NILS.load(Ordering::SeqCst);
+    if nils > 0 {
+        NILS.store(nils - 1, Ordering::SeqCst);
+        return std::ptr::null_mut();
+    }
+    unsafe { original(&NEXT_DRAWABLE)(layer, sel) }
+}
+
+/// The layer's next `count` calls of `nextDrawable` return nil, as after a
+/// timeout; later ones succeed again.
+pub struct NilDrawables(#[allow(dead_code)] Swizzle);
+
+impl NilDrawables {
+    pub fn new(layer: *mut c_void, count: usize) -> NilDrawables {
+        NILS.store(count, Ordering::SeqCst);
+        ASKED.store(0, Ordering::SeqCst);
+        NilDrawables(Swizzle::new(
+            layer,
+            c"nextDrawable",
+            next_drawable,
+            &NEXT_DRAWABLE,
+        ))
+    }
+
+    /// How many of the nils SDL has been given.
+    pub fn taken(&self, count: usize) -> usize {
+        count - NILS.load(Ordering::SeqCst)
+    }
 }
 
 static COMMAND_BUFFER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());

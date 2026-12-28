@@ -958,6 +958,162 @@ pub fn flush() -> Outcome {
     Ok(detail)
 }
 
+/// Draws that never reach a present must not keep their permits, session after
+/// session. Runs as a child: a leak would starve every later test.
+pub fn dropped() -> Outcome {
+    in_child("dropped")
+}
+
+pub fn dropped_child() -> Outcome {
+    const SESSIONS: usize = 6;
+    let yuv = &pattern::colours(W, H)[3];
+    let mut live = Vec::new();
+    for session in 0..SESSIONS {
+        pooled(|| -> Result<(), String> {
+            let screen = Screen::open(320, 180)?;
+            let surface = Surface::open(&screen, W, H, false)?;
+            let dst = rect(0, 0, 320, 180);
+            screen.clear();
+            // Several pictures and redraws, and no present.
+            for _ in 0..1 + session % 3 {
+                let buffer = Buffer::new(yuv, false, true)?;
+                surface
+                    .must_import(buffer.0, BT709, 0)
+                    .and_then(|()| surface.must_draw(dst))
+                    .map_err(|e| format!("session {session}: {e}; live after each: {live:?}"))?;
+                surface.must_redraw(dst)?;
+            }
+            // Torn down with and without a reset first.
+            if session % 2 == 0 {
+                surface.reset();
+            }
+            Ok(())
+        })?;
+        live.push(unsafe { ml_surface_drain(500) });
+    }
+    if live.iter().any(|&n| n != 0) {
+        return Err(format!(
+            "owners still live after each teardown: {live:?}, want all 0"
+        ));
+    }
+    Ok(format!(
+        "{SESSIONS} sessions torn down without a present, live=0 after each"
+    ))
+}
+
+/// A `nextDrawable` that fails once or twice must not be reported as a picture
+/// on screen. Runs as a child, like `dropped`.
+pub fn intermittent() -> Outcome {
+    in_child("intermittent")
+}
+
+pub fn intermittent_child() -> Outcome {
+    let screen = Screen::open(640, 360)?;
+    let surface = Surface::open(&screen, W, H, false)?;
+    let layer = unsafe { SDL_GetRenderMetalLayer(screen.renderer) };
+    drained()?;
+    let mut seen = Vec::new();
+    let mut bad = Vec::new();
+    let mut n = 0;
+    // Without a clear queued first, a single nil is already SDL's own.
+    for (nils, clear) in [(1, true), (2, true), (1, false)] {
+        for redraw in [false, true] {
+            let name = format!(
+                "{}{} nil x{nils}",
+                if redraw { "redraw" } else { "draw" },
+                if clear { "" } else { " without clear" }
+            );
+            // An ordinary frame first, so that no drawable is in hand.
+            n += 1;
+            screen.clear();
+            solid(&surface, n)?;
+            surface.must_draw(whole(&screen))?;
+            screen.present();
+            screen.pump(50);
+
+            if clear {
+                screen.clear();
+            }
+            if !redraw {
+                n += 1;
+                solid(&surface, n)?;
+            }
+            let failing = NilDrawables::new(layer, nils);
+            let status = if redraw {
+                surface.redraw(whole(&screen))
+            } else {
+                surface.draw(whole(&screen))
+            };
+            let taken = failing.taken(nils);
+            drop(failing);
+            if taken == 0 {
+                return Err(format!("{name}: SDL never asked for a drawable"));
+            }
+            match status {
+                OK => {
+                    if let Err(e) = shows(&screen, n) {
+                        bad.push(format!("{name}: reported OK but {e}"));
+                    }
+                }
+                NO_PASS => {}
+                s => bad.push(format!("{name}: {}", status_name(s))),
+            }
+            seen.push(format!("{name}={}", status_name(status)));
+            screen.present();
+
+            // The next frame has the picture.
+            screen.clear();
+            let status = surface.redraw(whole(&screen));
+            if status != OK {
+                bad.push(format!("{name}: next frame {}", status_name(status)));
+            } else if let Err(e) = shows(&screen, n) {
+                bad.push(format!("{name}: next frame {e}"));
+            }
+            screen.present();
+        }
+    }
+    surface.reset();
+    drop(surface);
+    drained()?;
+    if bad.is_empty() {
+        Ok(seen.join(", "))
+    } else {
+        Err(bad.join("; "))
+    }
+}
+
+/// Run `name`'s child body in its own process.
+fn in_child(name: &str) -> Outcome {
+    let out = Command::new(env::current_exe().map_err(|e| e.to_string())?)
+        .arg(format!("child-{name}"))
+        .output()
+        .map_err(|e| format!("run the child: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = |tag: &str| text.lines().find_map(|l| l.strip_prefix(tag));
+    match (line("child-pass "), line("child-fail ")) {
+        (Some(detail), _) if out.status.success() => Ok(detail.into()),
+        (_, Some(why)) => Err(why.into()),
+        _ => Err(format!(
+            "child ended with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )),
+    }
+}
+
+pub fn child(result: Outcome) -> ExitCode {
+    match result {
+        Ok(detail) => {
+            println!("child-pass {detail}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            println!("child-fail {}", why.replace('\n', " | "));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Run under `leaks`: 600 frames, direct or (baseline) the copy path.
 pub fn leaks_child(zero_copy: bool) -> ExitCode {
     let run = || -> Result<(), String> {

@@ -20,7 +20,7 @@ pub type Outcome = Result<String, String>;
 pub const SKIP: &str = "skip:";
 
 /// Name, watchdog seconds, body.
-const TESTS: [(&str, u64, fn() -> Outcome); 12] = [
+const TESTS: [(&str, u64, fn() -> Outcome); 14] = [
     ("colour", 120, tests::colour),
     ("scale", 60, tests::scale),
     ("stress", 420, tests::stress),
@@ -31,6 +31,8 @@ const TESTS: [(&str, u64, fn() -> Outcome); 12] = [
     ("resize", 180, tests::resize),
     ("occluded", 90, tests::occluded),
     ("flush", 120, tests::flush),
+    ("dropped", 90, tests::dropped),
+    ("intermittent", 90, tests::intermittent),
     ("leaks", 240, tests::leaks),
     ("validation", 420, tests::validation),
 ];
@@ -59,10 +61,12 @@ pub fn main() -> ExitCode {
         .skip(1)
         .filter(|a| !a.starts_with('-'))
         .collect();
-    // Child of the leaks test.
+    // Children of the tests that need their own process.
     match args.first().map(String::as_str) {
         Some("leaks-run") => return tests::leaks_child(true),
         Some("leaks-base") => return tests::leaks_child(false),
+        Some("child-dropped") => return tests::child(tests::dropped_child()),
+        Some("child-intermittent") => return tests::child(tests::intermittent_child()),
         _ => {}
     }
     // These open, resize and minimise windows, so a plain `cargo test` skips them.
