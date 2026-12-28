@@ -4,6 +4,11 @@ version = "1.0.0"
 edition = "2024"
 publish = false
 
+[features]
+# The macOS `bench-video` command, and its reference Metal renderer.
+bench = []
+bench-metal-direct = ["bench"]
+
 [dependencies]
 streaming-hud = { path = "../modules/hud" }
 streaming-plugins = { path = "../plugins", features = ["player-modules"] }

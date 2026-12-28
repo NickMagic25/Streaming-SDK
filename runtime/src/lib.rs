@@ -308,6 +308,10 @@ fn run() -> control::Result<()> {
                 timing_file,
             )?;
         }
+        #[cfg(all(feature = "bench", target_os = "macos"))]
+        ["bench-video", path, flags @ ..] => {
+            video::bench::run(Path::new(path), flags, &interrupt()?)?;
+        }
         ["video-fixture", path, flags @ ..] => {
             let (request, selection) = FixtureOptions::cli(flags)?;
             request.play(Path::new(path), &interrupt()?, Some(selection))?;

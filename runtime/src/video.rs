@@ -4,6 +4,8 @@ pub use mode::{DecoderPolicy, MAX_PIXELS, Mode, Presentation, Ullm};
 mod hud;
 mod profile;
 pub use profile::Profile;
+#[cfg(all(feature = "bench", target_os = "macos"))]
+pub(crate) mod bench;
 #[cfg(windows)]
 mod composition;
 #[cfg(windows)]
